@@ -1,0 +1,4 @@
+ticket_id,symbol,side,limit1_price,limit1_size_usdt,limit2_price,limit2_size_usdt,take_100d_extreme,recommended_stop,stop_method
+TT-01,LTCUSDT,long,82.40,50,80.10,50,104.90,77.60,struct
+TT-02,DOGEUSDT,long,0.1520,40,0.1475,40,0.2140,0.1431,3pct
+TT-03,BCHUSDT,short,512.0,60,526.0,60,430.0,545.0,struct
