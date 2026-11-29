@@ -24,6 +24,9 @@ class Params:
     min_gap_pct: float = 0.5    # swing must be at least this % beyond the deep limit
     pct_stop: float = 3.0       # fixed stop, % from the deep limit
     max_struct_dist_pct: float = 6.0  # structural stop wider than this (from avg entry) is rejected
+    min_atr_mult: float = 0.0   # structural stop must be >= this many ATR(14, 4h) from avg entry; 0 = off
+    max_swing_age_days: float = 0.0  # ignore swings older than this; 0 = off
+    atr_period: int = 14
 
 
 @dataclass
@@ -77,23 +80,42 @@ def find_swings(candles: list[Candle], k: int, lows: bool) -> list[Candle]:
     return out
 
 
+def atr_pct(candles: list[Candle], period: int = 14) -> float | None:
+    """Simple-average true range of the last `period` bars, % of the last close."""
+    if len(candles) < period + 1:
+        return None
+    trs = []
+    for prev, c in zip(candles[-period - 1:-1], candles[-period:]):
+        trs.append(max(c.high - c.low, abs(c.high - prev.close), abs(c.low - prev.close)))
+    return sum(trs) / period / candles[-1].close * 100
+
+
 def structural_stop(t: Ticket, candles: list[Candle], p: Params) -> tuple[float | None, Candle | None]:
-    """Nearest swing beyond the deep limit (by price), with min gap; stop = swing +- buffer."""
+    """Nearest swing beyond the deep limit (by price) that passes the filters; stop = swing +- buffer.
+
+    Filters: swing at least min_gap_pct beyond the deep limit; younger than max_swing_age_days;
+    resulting stop at least min_atr_mult * ATR4h% from the average entry.
+    """
     swings = find_swings(candles, p.pivot_k, lows=t.is_long)
-    deep = t.deep_price
+    if p.max_swing_age_days > 0 and candles:
+        cutoff = candles[-1].time_ms - p.max_swing_age_days * 86_400_000
+        swings = [c for c in swings if c.time_ms >= cutoff]
+    deep, avg = t.deep_price, t.avg_entry()
+    atr = atr_pct(candles, p.atr_period) if p.min_atr_mult > 0 else None
+    min_dist = (p.min_atr_mult * atr) if atr else 0.0
     if t.is_long:
         level = deep * (1 - p.min_gap_pct / 100)
-        cands = [c for c in swings if c.low < level]
-        if not cands:
-            return None, None
-        sw = max(cands, key=lambda c: c.low)
-        return sw.low * (1 - p.buffer_pct / 100), sw
-    level = deep * (1 + p.min_gap_pct / 100)
-    cands = [c for c in swings if c.high > level]
-    if not cands:
-        return None, None
-    sw = min(cands, key=lambda c: c.high)
-    return sw.high * (1 + p.buffer_pct / 100), sw
+        ordered = sorted((c for c in swings if c.low < level), key=lambda c: -c.low)
+        extreme, sign = (lambda c: c.low), -1
+    else:
+        level = deep * (1 + p.min_gap_pct / 100)
+        ordered = sorted((c for c in swings if c.high > level), key=lambda c: c.high)
+        extreme, sign = (lambda c: c.high), 1
+    for sw in ordered:
+        stop = extreme(sw) * (1 + sign * p.buffer_pct / 100)
+        if abs(avg - stop) / avg * 100 >= min_dist:
+            return stop, sw
+    return None, None
 
 
 def pct_stop(t: Ticket, p: Params) -> float:
@@ -130,7 +152,7 @@ def evaluate(t: Ticket, candles: list[Candle] | None, p: Params = Params()) -> d
     if candles:
         s_struct, swing = structural_stop(t, candles, p)
         if s_struct is None:
-            notes.append("нет свинга 4ч за лимиткой в окне свечей")
+            notes.append("нет свинга 4ч за лимиткой (с учётом фильтров)")
     else:
         notes.append("нет свечей")
     s_pct = pct_stop(t, p)
@@ -167,5 +189,6 @@ def evaluate(t: Ticket, candles: list[Candle] | None, p: Params = Params()) -> d
         "recommended_stop": rec,
         "stop_method": method,
         "note": "; ".join(notes),
+        "atr4h_pct": atr_pct(candles, p.atr_period) if candles else None,
     }
     return row

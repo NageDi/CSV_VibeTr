@@ -230,3 +230,31 @@ def test_read_tt_club_format(tmp_path):
     short = t[1]
     assert not short.is_long and short.deep_price == 1.93
     assert t[2].extra["note_in_ticket"] == "already executed"
+
+
+def test_atr_pct_step_by_step():
+    from stops.calc import atr_pct
+    # 3 bars: closes 10, 11, 12 ; TR2 = max(12-10, |12-10|, |10-10|) = 2 ; TR3 = max(13-11, 2, 0) = 2
+    c = [Candle(0, 10, 11, 9, 10), Candle(1, 10, 12, 10, 11), Candle(2, 11, 13, 11, 12)]
+    assert atr_pct(c, 2) == pytest.approx(2 / 12 * 100)
+    assert atr_pct(c, 5) is None
+
+
+def test_min_atr_mult_skips_tight_swing():
+    # deep 96, avg 97.96 ; swing 94 -> stop 93.718 = 4.33% ; swing 90 -> 89.73 = 8.4%
+    t = long_ticket()
+    from stops.calc import atr_pct
+    atr = atr_pct(mk(PATH))
+    mult = 4.4 / atr  # require 4.4% -> 94 rejected, 90 accepted
+    stop, sw = structural_stop(t, mk(PATH), Params(min_atr_mult=mult))
+    assert sw.low == 90
+
+
+def test_max_swing_age_drops_old_swings():
+    t = long_ticket()
+    c = mk(PATH)
+    # last candle index 22; swing 94 at index 5 is 17 bars = 2.83 days old, swing 90 at index 12 = 1.67 days
+    stop, sw = structural_stop(t, c, Params(max_swing_age_days=2.0))
+    assert sw.low == 90
+    stop, sw = structural_stop(t, c, Params(max_swing_age_days=1.0))
+    assert sw is None

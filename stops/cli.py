@@ -19,7 +19,7 @@ from .calc import Params, Ticket, evaluate
 REQUIRED = ["ticket_id", "symbol", "side", "limit1_price", "limit1_size_usdt",
             "limit2_price", "limit2_size_usdt", "take_100d_extreme"]
 PRICE_COLS = {"avg_entry", "deep_limit", "swing_price", "stop_struct", "stop_3pct", "recommended_stop"}
-PCT_COLS = {"stop_struct_dist_pct", "stop_3pct_dist_pct"}
+PCT_COLS = {"stop_struct_dist_pct", "stop_3pct_dist_pct", "atr4h_pct"}
 USD_COLS = {"risk_struct_usdt", "risk_struct_l1_usdt", "risk_3pct_usdt", "risk_3pct_l1_usdt"}
 RR_COLS = {"rr_struct", "rr_3pct"}
 
@@ -192,8 +192,13 @@ def run(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-gap-pct", type=float, default=Params.min_gap_pct)
     ap.add_argument("--pct-stop", type=float, default=Params.pct_stop)
     ap.add_argument("--max-struct-dist-pct", type=float, default=Params.max_struct_dist_pct)
+    ap.add_argument("--min-atr-mult", type=float, default=Params.min_atr_mult,
+                    help="structural stop at least N x ATR(14,4h) from avg entry (0 = off; suggested 1.5)")
+    ap.add_argument("--max-swing-age-days", type=float, default=Params.max_swing_age_days,
+                    help="ignore swings older than N days (0 = off; suggested 90)")
     args = ap.parse_args(argv)
-    params = Params(args.pivot_k, args.buffer_pct, args.min_gap_pct, args.pct_stop, args.max_struct_dist_pct)
+    params = Params(args.pivot_k, args.buffer_pct, args.min_gap_pct, args.pct_stop, args.max_struct_dist_pct,
+                    args.min_atr_mult, args.max_swing_age_days)
 
     tickets, header = read_tickets(args.tickets)
     out_path = args.out or args.tickets.with_name(args.tickets.stem + "_stops.csv")
