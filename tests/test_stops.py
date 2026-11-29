@@ -206,3 +206,27 @@ def test_tradingview_export_import(tmp_path):
     iso = tmp_path / "iso.csv"
     iso.write_text("time,open,high,low,close\n2026-11-08T04:00:00Z,1,2,0.5,1.5\n", encoding="utf-8")
     assert load_candles_csv(iso)[0].time_ms == 1_794_110_400_000
+
+
+TT_HEADER = "symbol,side,limit,price,qty,stop_3pct,margin_20x,max_loss_at_stop,note,take_100d_extreme\n"
+
+
+def test_read_tt_club_format(tmp_path):
+    from stops.cli import read_tickets
+    p = tmp_path / "tickets_tt.csv"
+    p.write_text(TT_HEADER +
+                 "LTCUSDT,LONG,1,46.25,0.432,44.8625,1.0,0.6,,74.98\n"
+                 "LTCUSDT,LONG,2,43.59,0.458,42.2823,1.0,0.6,,74.98\n"
+                 "RENDERUSDT,SHORT,1,1.905,10.4,1.96215,0.99,0.59,,1.226\n"
+                 "RENDERUSDT,SHORT,2,1.93,10.3,1.9879,0.99,0.6,,1.226\n"
+                 "RENDERUSDT,LONG,1,1.022,19.5,0.99134,1.0,0.6,already executed,2.227\n"
+                 "RENDERUSDT,LONG,2,0.987,20.2,0.95739,1.0,0.6,,2.227\n", encoding="utf-8")
+    t, header = read_tickets(p)
+    assert [x.ticket_id for x in t] == ["LTCUSDT_LONG", "RENDERUSDT_SHORT", "RENDERUSDT_LONG"]
+    ltc = t[0]
+    # size = qty * price: 0.432*46.25 = 19.98 ; 0.458*43.59 = 19.96
+    assert ltc.limit1_size_usdt == pytest.approx(19.98) and ltc.limit2_size_usdt == pytest.approx(19.96422)
+    assert ltc.deep_price == 43.59 and ltc.take == 74.98
+    short = t[1]
+    assert not short.is_long and short.deep_price == 1.93
+    assert t[2].extra["note_in_ticket"] == "already executed"

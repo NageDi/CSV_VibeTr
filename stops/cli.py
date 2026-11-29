@@ -48,6 +48,19 @@ def fmt(col: str, v) -> str:
 LONG_FMT = ["ticket_id", "symbol", "side", "limit_no", "limit_price"]  # one row per limit (Hash Hedge / TT CLUB export)
 
 
+TT_FMT = ["symbol", "side", "limit", "price", "qty", "take_100d_extreme"]  # tickets_tt_YYYYMMDD.csv (08.11 session)
+
+
+def _tt_row(r: dict) -> dict:
+    """Map a TT-club row (symbol,side,limit,price,qty,stop_3pct,...) onto the long format.
+
+    The file has no ticket id: a ticket is symbol + side (e.g. RENDERUSDT has a LONG and a SHORT ticket).
+    """
+    return {**r, "ticket_id": f"{r['symbol'].strip().upper()}_{r['side'].strip().upper()}",
+            "limit_no": r["limit"], "limit_price": r["price"], "stop": r.get("stop_3pct", ""),
+            "note_in_ticket": r.get("note", "")}
+
+
 def _f(v: str | None) -> float | None:
     v = (v or "").strip()
     return float(v) if v else None
@@ -61,6 +74,8 @@ def read_tickets(path: Path) -> tuple[list[Ticket], list[str]]:
         rows = list(reader)
     if all(c in header for c in LONG_FMT):
         return _read_long(rows, path)
+    if all(c in header for c in TT_FMT):
+        return _read_long([_tt_row(r) for r in rows], path)
     missing = [c for c in REQUIRED if c not in header]
     if missing:
         raise SystemExit(f"{path}: нет колонок {missing}")
@@ -97,10 +112,11 @@ def _read_long(rows: list[dict], path: Path) -> tuple[list[Ticket], list[str]]:
         extra = {"ticket_id": tid, "symbol": a["symbol"], "side": a["side"],
                  "limit1_price": a["limit_price"], "limit1_size_usdt": f"{sizes[0]:.2f}",
                  "limit2_price": b["limit_price"], "limit2_size_usdt": f"{sizes[1]:.2f}",
-                 "take_100d_extreme": f"{take}", "stop_in_ticket": a.get("stop", "")}
+                 "take_100d_extreme": f"{take}", "stop_in_ticket": a.get("stop", ""),
+                 "note_in_ticket": " | ".join(x for x in {r.get("note_in_ticket", "") for r in legs} if x)}
         tickets.append(Ticket(tid, a["symbol"].strip().upper(), a["side"].strip().lower(),
                               float(a["limit_price"]), sizes[0], float(b["limit_price"]), sizes[1], take, extra))
-    return tickets, list(REQUIRED) + ["stop_in_ticket"]
+    return tickets, list(REQUIRED) + ["stop_in_ticket", "note_in_ticket"]
 
 
 def _parse_time(v: str) -> int:
