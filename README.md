@@ -43,28 +43,42 @@ Windows PowerShell: `$env:TELEGRAM_BOT_TOKEN="..."` и т. д., затем `pyth
 ## Формат CSV
 
 Разделитель `,` или `;` (определяется автоматически), кодировка UTF-8 (BOM допустим).
-Названия колонок регистронезависимы, поддерживаются синонимы:
+Названия колонок регистронезависимы. Поддерживаются два формата.
 
-| Поле | Колонки |
+**1. Строка на лимитку: реальный `tickets_tt_*.csv`** (основной). Колонки `symbol, side, limit (1/2),
+price, qty, …, note, take_100d_extreme`. Колонки `ticket_id` нет, поэтому тикет определяется парой
+symbol+side, а id получается вида `RENDER-LONG` (у RENDER и NEAR есть и LONG, и SHORT).
+Бота нужно запускать на файле **`tickets_tt_*_stops_agreed.csv`**: стоп берётся только из
+`stop_agreed`. Если в файле есть только `stop_3pct`, бот откажется его читать и подскажет,
+что нужен файл согласованных стопов. Пример: [`examples/tickets_tt_stops_agreed_example.csv`](examples/tickets_tt_stops_agreed_example.csv)
+(цены вымышленные).
+
+- Лимитка, у которой в `note` есть `exclude` (например, PENGU limit 1 «already executed by user; exclude»),
+  показывается как «ИСКЛЮЧЕНА». Она не входит в размер и среднюю цену и не подтверждается.
+  Если исключены все лимитки тикета, тикет не показывается.
+- Размер = сумма `qty` активных лимиток. Средняя цена взвешивается по `qty`.
+- Если в строках одного тикета разные `stop_agreed` или тейки, бот покажет ⚠ и не даст подтвердить.
+- Если указан `risk_usd_position`, он выводится как «Риск по расчёту стопов».
+
+**2. Строка на тикет** (`ticket_id`, `limit1_price`, `limit2_price`, `limit*_size_usdt`, `recommended_stop`,
+`take_100d_extreme`, `avg_entry`), пример: [`examples/tickets_example.csv`](examples/tickets_example.csv).
+
+| Поле | Колонки (по приоритету) |
 |---|---|
-| id | `ticket_id`, `id`, `ticket` |
-| символ | `symbol`, `ticker`, `pair`, `coin` |
-| сторона | `side`, `direction` (`long`/`short`) |
-| вход 1 | `entry`, `limit1_price`, `limit_1`, … |
-| вход 2 (необяз.) | `entry2`, `limit2_price`, `limit_2`, … |
-| стоп | `stop`, `recommended_stop`, `stop_loss`, `sl` |
+| id | `ticket_id`, `id`, `ticket`; если нет, то symbol+side |
+| символ / сторона | `symbol`, `ticker`, `pair` / `side`, `direction` |
+| номер лимитки | `limit`, `limit_no`, `leg` |
+| цена | `entry`, `price`, `limit1_price`, …; вторая: `entry2`, `limit2_price` |
+| стоп | `stop_agreed`, `stop`, `recommended_stop`, `stop_loss`, `sl` (**не** `stop_3pct`) |
 | тейк | `take`, `take_profit`, `tp`, `take_100d_extreme` |
-| размер | `size`, `qty`, `size_usdt`; если нет — сумма `limit1_size_usdt + limit2_size_usdt` |
-
-Формат совпадает с выходом скрипта расчёта стопов (`tickets_*_stops.csv`): там стоп берётся
-из `recommended_stop`, вход для расчёта риска из `avg_entry` (если её нет, то среднее двух лимиток).
-Пример: [`examples/tickets_example.csv`](examples/tickets_example.csv).
+| размер | `size`, `qty`, `size_usdt`, `limit1_size_usdt` + `limit2_size_usdt` |
 
 Поведение при подтверждении:
+- `confirmed=1` ставится во все активные строки тикета, исключённые строки не трогаются;
 - остальные колонки и порядок строк сохраняются, статусные колонки добавляются в конец;
 - запись атомарная (временный файл + `os.replace`), CSV не остаётся «наполовину записанным»;
 - повторное нажатие ничего не меняет (первое подтверждение не перезаписывается);
-- если вход/стоп/тейк не разбираются как числа, тикет не подтверждается;
+- если стопа нет, он не разбирается как число или различается между лимитками, тикет не подтверждается;
 - если стоп или тейк стоит не с той стороны входа, в сообщении будет предупреждение ⚠.
 
 Ограничение: не держите CSV открытым в Excel во время работы бота. Excel блокирует файл
