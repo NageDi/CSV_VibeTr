@@ -103,27 +103,58 @@ def _read_long(rows: list[dict], path: Path) -> tuple[list[Ticket], list[str]]:
     return tickets, list(REQUIRED) + ["stop_in_ticket"]
 
 
+def _parse_time(v: str) -> int:
+    """Unix seconds / milliseconds or ISO-8601 string -> ms UTC."""
+    from datetime import datetime, timezone
+    v = v.strip()
+    try:
+        x = float(v)
+        return int(x if x > 1e11 else x * 1000)
+    except ValueError:
+        dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+
+
 def load_candles_csv(path: Path) -> list[Candle]:
-    """CSV with columns time_ms (or timestamp ISO), open, high, low, close."""
-    from datetime import datetime
+    """CSV with a time column (time_ms | timestamp | time | date) and open, high, low, close.
+
+    Covers the repo's own format and TradingView "Export chart data" (time as unix
+    seconds or ISO, column names case-insensitive).
+    """
     out = []
-    with path.open(newline="", encoding="utf-8") as f:
-        for r in csv.DictReader(f):
-            if "time_ms" in r:
-                t = int(r["time_ms"])
-            else:
-                t = int(datetime.fromisoformat(r["timestamp"]).timestamp() * 1000)
-            out.append(Candle(t, float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])))
+    with path.open(newline="", encoding="utf-8-sig") as f:
+        for raw in csv.DictReader(f):
+            r = {(k or "").strip().lower(): v for k, v in raw.items()}
+            tcol = next((c for c in ("time_ms", "timestamp", "time", "date", "datetime") if r.get(c)), None)
+            if tcol is None:
+                raise SystemExit(f"{path}: нет колонки времени")
+            out.append(Candle(_parse_time(r[tcol]), float(r["open"]), float(r["high"]),
+                              float(r["low"]), float(r["close"])))
     out.sort(key=lambda c: c.time_ms)
     return out
+
+
+def find_candles_file(d: Path, symbol: str) -> Path | None:
+    """<SYMBOL>_4h.csv, or a TradingView export like 'BITUNIX_LTCUSDT.P, 240_ab12c.csv'."""
+    exact = d / f"{symbol}_4h.csv"
+    if exact.exists():
+        return exact
+    for p in sorted(d.glob("*.csv")):
+        name = p.name.upper()
+        tv_sym = name.split(",")[0].split("_", 1)[-1].split(".")[0]
+        if tv_sym == symbol and ", 240" in name:
+            return p
+    return None
 
 
 def get_candles(symbol: str, args) -> tuple[list[Candle] | None, str, str]:
     """Return candles, the source label, and an error note."""
     if args.candles_dir:
-        p = Path(args.candles_dir) / f"{symbol}_4h.csv"
-        if not p.exists():
-            return None, "", f"нет файла {p.name}"
+        p = find_candles_file(Path(args.candles_dir), symbol)
+        if p is None:
+            return None, "", f"нет файла {symbol}_4h.csv"
         return load_candles_csv(p), f"file:{p.name}", ""
     order = [x.strip() for x in args.source.split(",") if x.strip()]
     candles, used, errors = sources.fetch_first_available(order, symbol, "4h", args.bars)

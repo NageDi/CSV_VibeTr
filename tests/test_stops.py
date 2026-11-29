@@ -191,3 +191,18 @@ def test_fetch_first_available_falls_back(monkeypatch):
     monkeypatch.setitem(sources.SOURCES, "gate", lambda *a: c)
     got, used, errs = sources.fetch_first_available(["bitunix", "gate"], "LTCUSDT")
     assert used == "gate" and len(got) == len(c) and "bitunix: blocked" in errs[0]
+
+
+def test_tradingview_export_import(tmp_path):
+    from stops.cli import find_candles_file, load_candles_csv
+    p = tmp_path / "BITUNIX_LTCUSDT.P, 240_ab12c.csv"
+    p.write_text("time,open,high,low,close,Volume\n1700014400,2,3,1,2.5,10\n1700000000,1,2,0.5,1.5,10\n",
+                 encoding="utf-8")
+    (tmp_path / "BITUNIX_LTCUSDT.P, 1D_zz.csv").write_text("time,open,high,low,close\n", encoding="utf-8")
+    assert find_candles_file(tmp_path, "LTCUSDT") == p
+    assert find_candles_file(tmp_path, "BCHUSDT") is None
+    c = load_candles_csv(p)
+    assert [x.time_ms for x in c] == [1_700_000_000_000, 1_700_014_400_000] and c[1].low == 1.0
+    iso = tmp_path / "iso.csv"
+    iso.write_text("time,open,high,low,close\n2026-11-08T04:00:00Z,1,2,0.5,1.5\n", encoding="utf-8")
+    assert load_candles_csv(iso)[0].time_ms == 1_794_110_400_000
