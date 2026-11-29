@@ -145,3 +145,24 @@ def test_example_file_has_20_tickets_and_required_columns():
     t, _ = read_tickets(Path(__file__).parent.parent / "tickets" / "tickets_tt_example.csv")
     assert len(t) == 20
     assert [x.symbol for x in t[:5]] == ["1000SHIBUSDT", "LTCUSDT", "BCHUSDT", "DOGEUSDT", "ADAUSDT"]
+
+
+def test_read_long_format_one_row_per_limit(tmp_path):
+    from stops.cli import read_tickets
+    p = tmp_path / "long.csv"
+    p.write_text(
+        "﻿tier,symbol,side,limit_no,limit_price,qty,stop,take_last,margin_usd,notional_usd,"
+        "risk_usd_if_stop,risk_pct_deposit,ticket_id,status,created_utc,post_url,note,tp1,tp2,tp3\n"
+        "A,LTCUSDT,long,2,96,13.0208,90,130,250,1250,,,X1,new,,,,,,130\n"
+        "A,LTCUSDT,long,1,100,12.5,90,130,250,1250,,,X1,new,,,,,,130\n", encoding="utf-8")
+    t, header = read_tickets(p)
+    assert len(t) == 1 and t[0].limit1_price == 100 and t[0].limit2_price == 96
+    assert t[0].limit1_size_usdt == 1250 and t[0].take == 130
+    assert t[0].extra["stop_in_ticket"] == "90" and "stop_in_ticket" in header
+
+
+def test_read_long_format_empty_file(tmp_path):
+    from stops.cli import read_tickets
+    p = tmp_path / "empty.csv"
+    p.write_text("tier,symbol,side,limit_no,limit_price,qty,stop,take_last,notional_usd,ticket_id\n", encoding="utf-8")
+    assert read_tickets(p)[0] == []

@@ -45,22 +45,62 @@ def fmt(col: str, v) -> str:
     return str(v)
 
 
+LONG_FMT = ["ticket_id", "symbol", "side", "limit_no", "limit_price"]  # one row per limit (Hash Hedge / TT CLUB export)
+
+
+def _f(v: str | None) -> float | None:
+    v = (v or "").strip()
+    return float(v) if v else None
+
+
 def read_tickets(path: Path) -> tuple[list[Ticket], list[str]]:
+    """Wide format (one row per ticket) or long format (one row per limit, grouped by ticket_id)."""
     with path.open(newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         header = reader.fieldnames or []
-        missing = [c for c in REQUIRED if c not in header]
-        if missing:
-            raise SystemExit(f"{path}: нет колонок {missing}")
-        tickets = []
-        for r in reader:
-            tickets.append(Ticket(
-                ticket_id=r["ticket_id"], symbol=r["symbol"].strip().upper(), side=r["side"].strip().lower(),
-                limit1_price=float(r["limit1_price"]), limit1_size_usdt=float(r["limit1_size_usdt"]),
-                limit2_price=float(r["limit2_price"]), limit2_size_usdt=float(r["limit2_size_usdt"]),
-                take=float(r["take_100d_extreme"]), extra=r,
-            ))
+        rows = list(reader)
+    if all(c in header for c in LONG_FMT):
+        return _read_long(rows, path)
+    missing = [c for c in REQUIRED if c not in header]
+    if missing:
+        raise SystemExit(f"{path}: нет колонок {missing}")
+    tickets = [Ticket(
+        ticket_id=r["ticket_id"], symbol=r["symbol"].strip().upper(), side=r["side"].strip().lower(),
+        limit1_price=float(r["limit1_price"]), limit1_size_usdt=float(r["limit1_size_usdt"]),
+        limit2_price=float(r["limit2_price"]), limit2_size_usdt=float(r["limit2_size_usdt"]),
+        take=float(r["take_100d_extreme"]), extra=r,
+    ) for r in rows]
     return tickets, header
+
+
+def _read_long(rows: list[dict], path: Path) -> tuple[list[Ticket], list[str]]:
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        groups.setdefault(r["ticket_id"], []).append(r)
+    tickets = []
+    for tid, legs in groups.items():
+        legs.sort(key=lambda r: int(float(r["limit_no"])))
+        if len(legs) != 2:
+            raise SystemExit(f"{path}: тикет {tid}: ожидалось 2 лимитки, найдено {len(legs)}")
+        sizes = []
+        for r in legs:
+            size = _f(r.get("notional_usd"))
+            if size is None and _f(r.get("qty")) is not None:
+                size = _f(r["qty"]) * float(r["limit_price"])
+            if size is None:
+                raise SystemExit(f"{path}: тикет {tid}: нет notional_usd/qty")
+            sizes.append(size)
+        take = _f(legs[0].get("take_100d_extreme")) or _f(legs[0].get("take_last"))
+        if take is None:
+            raise SystemExit(f"{path}: тикет {tid}: нет take_100d_extreme/take_last")
+        a, b = legs
+        extra = {"ticket_id": tid, "symbol": a["symbol"], "side": a["side"],
+                 "limit1_price": a["limit_price"], "limit1_size_usdt": f"{sizes[0]:.2f}",
+                 "limit2_price": b["limit_price"], "limit2_size_usdt": f"{sizes[1]:.2f}",
+                 "take_100d_extreme": f"{take}", "stop_in_ticket": a.get("stop", "")}
+        tickets.append(Ticket(tid, a["symbol"].strip().upper(), a["side"].strip().lower(),
+                              float(a["limit_price"]), sizes[0], float(b["limit_price"]), sizes[1], take, extra))
+    return tickets, list(REQUIRED) + ["stop_in_ticket"]
 
 
 def load_candles_csv(path: Path) -> list[Candle]:

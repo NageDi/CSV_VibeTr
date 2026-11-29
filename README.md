@@ -32,6 +32,7 @@ python -m pytest -q tests
 
 * `symbol` в написании Bitunix (например, `1000SHIBUSDT`, если SHIB торгуется в лотах по 1000; проверьте у себя).
 * `size_*_usdt` — номинал лимитки в USDT, количество = size / price.
+* Также читается «длинный» формат выгрузки Hash Hedge (`tickets/latest.csv`: строка на лимитку, колонки `ticket_id, symbol, side, limit_no, limit_price, notional_usd|qty, stop, take_last`). Строки группируются по `ticket_id`, размер = `notional_usd` (или `qty × limit_price`), тейк = `take_100d_extreme`, если есть, иначе `take_last`; стоп из поста сохраняется в `stop_in_ticket` для сравнения.
 * `tickets/tickets_tt_example.csv` — **пример структуры с условными ценами**, не реальные тикеты от 08.11.
 
 ## Методика
