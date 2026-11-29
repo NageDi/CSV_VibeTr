@@ -12,7 +12,7 @@ import math
 import sys
 from pathlib import Path
 
-from . import bitunix
+from . import bitunix, sources
 from .bitunix import Candle
 from .calc import Params, Ticket, evaluate
 
@@ -118,17 +118,18 @@ def load_candles_csv(path: Path) -> list[Candle]:
     return out
 
 
-def get_candles(symbol: str, args) -> tuple[list[Candle] | None, str]:
+def get_candles(symbol: str, args) -> tuple[list[Candle] | None, str, str]:
+    """Return candles, the source label, and an error note."""
     if args.candles_dir:
         p = Path(args.candles_dir) / f"{symbol}_4h.csv"
         if not p.exists():
-            return None, f"нет файла {p.name}"
-        return load_candles_csv(p), ""
-    try:
-        c = bitunix.fetch_klines(symbol, "4h", args.bars)
-        return bitunix.drop_unclosed(c, "4h"), ""
-    except Exception as e:  # network, unknown symbol, API error
-        return None, f"Bitunix: {e}"
+            return None, "", f"нет файла {p.name}"
+        return load_candles_csv(p), f"file:{p.name}", ""
+    order = [x.strip() for x in args.source.split(",") if x.strip()]
+    candles, used, errors = sources.fetch_first_available(order, symbol, "4h", args.bars)
+    if not candles:
+        return None, "", "; ".join(errors)
+    return candles, used, ""
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -136,7 +137,9 @@ def run(argv: list[str] | None = None) -> int:
     ap.add_argument("tickets", type=Path)
     ap.add_argument("-o", "--out", type=Path)
     ap.add_argument("--candles-dir", help="offline: <dir>/<SYMBOL>_4h.csv instead of the API")
-    ap.add_argument("--bars", type=int, default=200, help="4h bars to load (API max 200 = ~33 days)")
+    ap.add_argument("--source", default="bitunix,gate,binance,bybit",
+                    help="candle sources in order of preference, comma-separated: " + ",".join(sources.SOURCES))
+    ap.add_argument("--bars", type=int, default=200, help="4h bars to load (200 = ~33 days)")
     ap.add_argument("--pivot-k", type=int, default=Params.pivot_k)
     ap.add_argument("--buffer-pct", type=float, default=Params.buffer_pct)
     ap.add_argument("--min-gap-pct", type=float, default=Params.min_gap_pct)
@@ -147,13 +150,14 @@ def run(argv: list[str] | None = None) -> int:
 
     tickets, header = read_tickets(args.tickets)
     out_path = args.out or args.tickets.with_name(args.tickets.stem + "_stops.csv")
-    cache: dict[str, tuple[list[Candle] | None, str]] = {}
+    cache: dict[str, tuple[list[Candle] | None, str, str]] = {}
     rows = []
     for t in tickets:
         if t.symbol not in cache:
             cache[t.symbol] = get_candles(t.symbol, args)
-        candles, err = cache[t.symbol]
+        candles, used, err = cache[t.symbol]
         res = evaluate(t, candles, params)
+        res["candles_source"] = used
         if err:
             res["note"] = "; ".join(x for x in (err, res["note"]) if x)
         rows.append((t, res))
@@ -165,6 +169,8 @@ def run(argv: list[str] | None = None) -> int:
         for t, res in rows:
             w.writerow([t.extra[c] for c in header] + [fmt(c, res[c]) for c in new_cols if c not in header])
 
+    used = sorted({r["candles_source"] for _, r in rows if r["candles_source"]})
+    print(f"Источник свечей 4ч: {', '.join(used) or 'нет'}\n")
     print(summary_markdown(rows))
     print(f"\nЗаписано: {out_path}", file=sys.stderr)
     return 0

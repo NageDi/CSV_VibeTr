@@ -166,3 +166,28 @@ def test_read_long_format_empty_file(tmp_path):
     p = tmp_path / "empty.csv"
     p.write_text("tier,symbol,side,limit_no,limit_price,qty,stop,take_last,notional_usd,ticket_id\n", encoding="utf-8")
     assert read_tickets(p)[0] == []
+
+
+def test_source_parsers_and_1000_scaling():
+    from stops import sources
+    g = sources.parse_gate([{"t": 20, "o": "1", "h": "2", "l": "0.5", "c": "1.5"},
+                            {"t": 10, "o": "1", "h": "3", "l": "0.4", "c": "1.1"}])
+    assert [c.time_ms for c in g] == [10_000, 20_000]
+    b = sources.parse_bybit({"retCode": 0, "result": {"list": [["2", "1", "2", "0.5", "1.5", "9"],
+                                                                ["1", "1", "3", "0.4", "1.1", "9"]]}})
+    assert [c.time_ms for c in b] == [1, 2] and b[0].high == 3.0
+    assert sources.split_1000("1000SHIBUSDT") == ("SHIBUSDT", 1000.0)
+    assert sources.split_1000("LTCUSDT") == ("LTCUSDT", 1.0)
+    assert sources.scale(g, 1000)[0].low == pytest.approx(400)
+
+
+def test_fetch_first_available_falls_back(monkeypatch):
+    from stops import sources
+    c = mk(PATH, t0=0)
+
+    def boom(*a):
+        raise OSError("blocked")
+    monkeypatch.setitem(sources.SOURCES, "bitunix", boom)
+    monkeypatch.setitem(sources.SOURCES, "gate", lambda *a: c)
+    got, used, errs = sources.fetch_first_available(["bitunix", "gate"], "LTCUSDT")
+    assert used == "gate" and len(got) == len(c) and "bitunix: blocked" in errs[0]

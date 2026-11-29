@@ -24,6 +24,8 @@ python -m stops.cli tickets/tickets_tt_example.csv --candles-dir data/candles   
 python -m pytest -q tests
 ```
 
+Источник свечей переключается: `--source bitunix,gate,binance,bybit` (по умолчанию в этом порядке; берётся первый ответивший). Использованная биржа пишется в колонку `candles_source` и в шапку отчёта: цены на разных биржах немного расходятся, поэтому свинг и стоп тоже могут отличаться на доли процента. Для Gate тикер `1000SHIBUSDT` берётся как `SHIB_USDT`, и цены умножаются на 1000.
+
 Результат: `<имя>_stops.csv` рядом со входом (исходные колонки + расчёт) и Markdown-таблица в stdout. Зависимостей нет, только стандартная библиотека Python 3.10+.
 
 ## Вход
@@ -59,7 +61,7 @@ python -m pytest -q tests
 
 ## Выходные колонки
 
-`avg_entry, deep_limit, swing_price, swing_time_utc, stop_struct, stop_struct_dist_pct, risk_struct_usdt, risk_struct_l1_usdt, rr_struct, stop_3pct, stop_3pct_dist_pct, risk_3pct_usdt, risk_3pct_l1_usdt, rr_3pct, tighter, recommended_stop, stop_method, note`
+`avg_entry, deep_limit, swing_price, swing_time_utc, stop_struct, stop_struct_dist_pct, risk_struct_usdt, risk_struct_l1_usdt, rr_struct, stop_3pct, stop_3pct_dist_pct, risk_3pct_usdt, risk_3pct_l1_usdt, rr_3pct, tighter, recommended_stop, stop_method, note, candles_source`
 
 Для Telegram-бота: entry = `limit1_price`/`limit2_price`, stop = `recommended_stop`, take = `take_100d_extreme`, size = сумма `size_*_usdt`.
 
