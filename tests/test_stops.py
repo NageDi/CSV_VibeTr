@@ -132,7 +132,7 @@ def test_cli_offline(tmp_path, capsys):
         w.writerow(["time_ms", "open", "high", "low", "close"])
         for c in mk(PATH):
             w.writerow([c.time_ms, c.open, c.high, c.low, c.close])
-    assert run([str(tickets), "--candles-dir", str(cdir)]) == 0
+    assert run([str(tickets), "--candles-dir", str(cdir), "--min-atr-mult", "0", "--max-swing-age-days", "0"]) == 0
     rows = list(csv.DictReader((tmp_path / "t_stops.csv").open(encoding="utf-8")))
     assert rows[0]["stop_method"] == "struct" and rows[0]["recommended_stop"] == "93.718"
     assert rows[1]["stop_method"] == "3pct" and "нет файла" in rows[1]["note"]

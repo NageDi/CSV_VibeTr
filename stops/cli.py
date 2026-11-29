@@ -184,18 +184,19 @@ def run(argv: list[str] | None = None) -> int:
     ap.add_argument("tickets", type=Path)
     ap.add_argument("-o", "--out", type=Path)
     ap.add_argument("--candles-dir", help="offline: <dir>/<SYMBOL>_4h.csv instead of the API")
-    ap.add_argument("--source", default="bitunix,gate,binance,bybit",
+    ap.add_argument("--source", default="gate,bitunix,binance,bybit",
                     help="candle sources in order of preference, comma-separated: " + ",".join(sources.SOURCES))
-    ap.add_argument("--bars", type=int, default=200, help="4h bars to load (200 = ~33 days)")
+    ap.add_argument("--bars", type=int, default=1500,
+                    help="4h bars to load (1500 = ~250 days; Bitunix returns at most 200 per request)")
     ap.add_argument("--pivot-k", type=int, default=Params.pivot_k)
     ap.add_argument("--buffer-pct", type=float, default=Params.buffer_pct)
     ap.add_argument("--min-gap-pct", type=float, default=Params.min_gap_pct)
     ap.add_argument("--pct-stop", type=float, default=Params.pct_stop)
     ap.add_argument("--max-struct-dist-pct", type=float, default=Params.max_struct_dist_pct)
-    ap.add_argument("--min-atr-mult", type=float, default=Params.min_atr_mult,
-                    help="structural stop at least N x ATR(14,4h) from avg entry (0 = off; suggested 1.5)")
-    ap.add_argument("--max-swing-age-days", type=float, default=Params.max_swing_age_days,
-                    help="ignore swings older than N days (0 = off; suggested 90)")
+    ap.add_argument("--min-atr-mult", type=float, default=1.5,
+                    help="structural stop at least N x ATR(14,4h) from avg entry (0 = off; agreed 29.11: 1.5)")
+    ap.add_argument("--max-swing-age-days", type=float, default=90.0,
+                    help="ignore swings older than N days (0 = off; agreed 29.11: 90)")
     args = ap.parse_args(argv)
     params = Params(args.pivot_k, args.buffer_pct, args.min_gap_pct, args.pct_stop, args.max_struct_dist_pct,
                     args.min_atr_mult, args.max_swing_age_days)
