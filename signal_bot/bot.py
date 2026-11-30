@@ -84,6 +84,13 @@ def build_app(cfg: Config) -> Application:
         if not allowed(update):
             return await deny(update)
         context.user_data.pop(handlers.EDIT_KEY, None)
+        payload = context.args[0] if context.args else None
+        link = handlers.handle_start_payload(cfg.tickets_csv, payload, update.effective_user.id,
+                                             cfg.allowed_user_ids)
+        if link is not None:
+            log.info("dashboard-link payload=%s -> %s", payload, link.answer)
+            await update.effective_message.reply_text(link.answer, reply_markup=REPLY_MARKUP)
+            return await show(update, context, link)
         await update.effective_message.reply_text("Клавиатура внизу: 🏠 Меню, 🟡 Ожидают, 📊 Риск.",
                                                   reply_markup=REPLY_MARKUP)
         await show(update, context, handlers.home(cfg.tickets_csv))
@@ -156,6 +163,12 @@ def build_app(cfg: Config) -> Application:
                             reply.screen, context.user_data)
 
     async def post_init(app: Application) -> None:
+        try:
+            name = app.bot.username
+            log.info("Бот: @%s (ссылки дашборда: https://t.me/%s?start=dash_<status>_<SYMBOL>_<SIDE>)",
+                     name, name)
+        except (RuntimeError, TelegramError):
+            log.info("Имя бота пока неизвестно")
         try:
             await app.bot.set_my_commands([
                 BotCommand("start", "Меню"), BotCommand("tickets", "Ожидающие тикеты"),

@@ -216,3 +216,39 @@ def test_long_symbol_list_button_fits(tmp_path):
                  "1000FARTCOINUSDT,SHORT,1,0.2477,8070,,0.1091,0.266049\n", encoding="utf-8")
     s = sc.list_screen(tk.load_tickets(p), "p", 0)
     assert sc.labels_fit(s) == []
+
+
+# ---------- ссылки из дашборда: t.me/<бот>?start=dash_<status>_<SYMBOL>_<SIDE> ----------
+
+@pytest.mark.parametrize("payload,expected", [
+    ("dash_confirmed_NEARUSDT_SHORT", ("confirmed", "NEAR-SHORT")),
+    ("dash_pending_1000FARTCOINUSDT_SHORT", ("pending", "1000FARTCOIN-SHORT")),
+    ("dash_deferred_RENDERUSDT_LONG", ("deferred", "RENDER-LONG")),
+    ("dash_rejected_ADAUSDT_LONG", ("rejected", "ADA-LONG")),
+])
+def test_parse_start_payload(payload, expected):
+    assert handlers.parse_start_payload(payload) == expected
+
+
+@pytest.mark.parametrize("payload", [None, "", "hello", "dash_buy_NEARUSDT_SHORT", "dash_confirmed_NEARUSDT",
+                                     "dash_confirmed__SHORT", "dash_confirmed_NE-AR_SHORT", "dash_" + "A" * 70])
+def test_parse_start_payload_rejects(payload):
+    assert handlers.parse_start_payload(payload) is None
+
+
+def test_deep_link_applies_status(real):
+    r = handlers.handle_start_payload(real, "dash_confirmed_RENDERUSDT_LONG", 42, ME)
+    assert r.answer == "🖥 Из дашборда: ✅ RENDER-LONG — подтверждён"
+    t = next(t for t in tk.load_tickets(real) if t.ticket_id == "RENDER-LONG")
+    assert t.status == tk.CONFIRMED and t.status_by == handlers.DEEP_LINK_BY
+    assert r.new_message and r.screen is not None
+    again = handlers.handle_start_payload(real, "dash_confirmed_RENDERUSDT_LONG", 42, ME)
+    assert "уже был" in again.answer
+
+
+def test_deep_link_denied_and_unknown(real):
+    assert handlers.handle_start_payload(real, "dash_rejected_RENDERUSDT_LONG", 7, ME).answer == "Нет доступа"
+    assert all(t.status == tk.PENDING for t in tk.load_tickets(real))
+    r = handlers.handle_start_payload(real, "dash_rejected_NEARUSDT_SHORT", 42, ME)
+    assert "не применено" in r.answer and "не найден" in r.answer
+    assert handlers.handle_start_payload(real, None, 42, ME) is None

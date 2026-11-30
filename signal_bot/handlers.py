@@ -73,6 +73,57 @@ def open_card(csv_path: str, ticket_id: str) -> Reply:
     return Reply(screen=sc.card(ts, "a", tid), new_message=True)
 
 
+DEEP_LINK_STATUSES = {tk.CONFIRMED, tk.REJECTED, tk.DEFERRED, tk.PENDING}
+DEEP_LINK_BY = "dashboard-link"
+
+
+def parse_start_payload(payload: str | None) -> tuple[str, str] | None:
+    """`dash_<status>_<SYMBOL>_<SIDE>` -> (status, ticket_id). Остальное -> None.
+
+    Пример: dash_confirmed_NEARUSDT_SHORT -> ("confirmed", "NEAR-SHORT").
+    """
+    if not payload or not payload.startswith("dash_") or len(payload) > 64:
+        return None
+    rest = payload[5:]
+    status, _, rest = rest.partition("_")
+    symbol, _, side = rest.rpartition("_")
+    if status not in DEEP_LINK_STATUSES or not symbol or not side:
+        return None
+    if not all(ch.isalnum() and ch.isascii() for ch in symbol + side):
+        return None
+    tid = tk.ticket_id_for(symbol, side)
+    return (status, tid) if tid else None
+
+
+def handle_start_payload(csv_path: str, payload: str | None, user_id: int | None,
+                         allowed: frozenset[int]) -> Reply | None:
+    """Ссылка из дашборда t.me/<бот>?start=dash_... Применяет статус и показывает карточку.
+
+    None — payload не из дашборда (обычный /start).
+    """
+    parsed = parse_start_payload(payload)
+    if parsed is None:
+        return None
+    if not is_allowed(user_id, allowed):
+        return Reply("Нет доступа")
+    status, tid = parsed
+    try:
+        res = tk.set_status(csv_path, tid, status, DEEP_LINK_BY)
+        ts = _load(csv_path)
+    except (tk.TicketError, OSError) as exc:
+        return Reply(f"🖥 Из дашборда не применено ({tid}): {exc}", _error_screen(exc), True)
+    label = tk.STATUS_LABELS[status]
+    if res.ok:
+        text = f"🖥 Из дашборда: {tk.STATUS_ICONS[status]} {tid} — {label}"
+        if res.already:
+            text += " (уже был)"
+    else:
+        text = f"🖥 Из дашборда не применено ({tid}): {res.message}"
+    if all(t.ticket_id != tid for t in ts):
+        return Reply(text, sc.home(ts), new_message=True)
+    return Reply(text, sc.card(ts, "a", tid, notice=text), new_message=True)
+
+
 def handle_callback(csv_path: str, data: str | None, user_id: int | None, username: str | None,
                     allowed: frozenset[int], state: dict) -> Reply:
     if not is_allowed(user_id, allowed):
