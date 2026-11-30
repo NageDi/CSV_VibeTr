@@ -194,3 +194,25 @@ def test_all_screens_fit_callback_limit(real):
     screens = [sc.home(ts), sc.risk_screen(ts)] + [sc.list_screen(ts, k, 0) for k in sc.LISTS]
     screens += [sc.card(ts, k, t.ticket_id) for k in sc.LISTS for t in ts]
     assert all(sc.check_callback_sizes(s) for s in screens)
+
+
+def test_labels_fit_narrow_screen(real):
+    ts = tk.load_tickets(real)
+    # много тикетов в каждом статусе, чтобы числа были двузначными
+    screens = [sc.home(ts), sc.risk_screen(ts)] + [sc.list_screen(ts, k, 0) for k in sc.LISTS]
+    screens += [sc.card(ts, k, t.ticket_id) for k in sc.LISTS for t in ts]
+    for s in screens:
+        assert sc.labels_fit(s) == [], s.keyboard
+
+
+def test_home_labels_number_first(real):
+    labels = [t for row in sc.home(tk.load_tickets(real)).keyboard for t, _ in row]
+    assert "✅ 0 подтв." in labels and "🟡 3 ждут" in labels
+
+
+def test_long_symbol_list_button_fits(tmp_path):
+    p = tmp_path / "x.csv"
+    p.write_text("symbol,side,limit,price,qty,note,take_100d_extreme,stop_agreed\n"
+                 "1000FARTCOINUSDT,SHORT,1,0.2477,8070,,0.1091,0.266049\n", encoding="utf-8")
+    s = sc.list_screen(tk.load_tickets(p), "p", 0)
+    assert sc.labels_fit(s) == []

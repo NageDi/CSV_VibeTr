@@ -112,15 +112,16 @@ def home(tickets: list[tk.Ticket]) -> Screen:
     if warn:
         lines.append(f"⚠ Требуют внимания: {warn}")
     lines += ["", "<i>На биржу бот ничего не отправляет: статусы пишутся только в CSV.</i>"]
+    # Число впереди, слова короткие: на узком экране Telegram обрезает конец подписи.
     kb: Keyboard = [
-        [(f"🟡 Ожидают {c['pending']}", "L:p:0"), (f"✅ Подтверждённые {c['confirmed']}", "L:c:0")],
-        [(f"⏸ Отложенные {c['deferred']}", "L:d:0"), (f"❌ Отклонённые {c['rejected']}", "L:r:0")],
+        [(f"🟡 {c['pending']} ждут", "L:p:0"), (f"✅ {c['confirmed']} подтв.", "L:c:0")],
+        [(f"⏸ {c['deferred']} отлож.", "L:d:0"), (f"❌ {c['rejected']} откл.", "L:r:0")],
     ]
     row = [("📊 Риск", "R")]
     if warn:
-        row.insert(0, (f"⚠ Внимание {warn}", "L:w:0"))
+        row.insert(0, (f"⚠ {warn} внимание", "L:w:0"))
     kb.append(row)
-    kb.append([("📋 Все тикеты", "L:a:0"), ("🔄 Обновить", "h")])
+    kb.append([(f"📋 Все {s['total']}", "L:a:0"), ("🔄 Обновить", "h")])
     return Screen("\n".join(lines), kb)
 
 
@@ -129,7 +130,9 @@ def home(tickets: list[tk.Ticket]) -> Screen:
 def ticket_button_label(t: tk.Ticket, with_status: bool) -> str:
     st = f"{tk.STATUS_ICONS[t.status]} " if with_status else ""
     warn = " ⚠" if tk.validate_levels(t) else ""
-    return f"{st}{_dir(t)} {_short(t)} · R:R {_rr_short(t)} · {_fmt_num(_risk(t))} ${warn}"
+    risk = _risk(t)
+    risk_s = _fmt_num(risk, "1" if risk is not None and abs(risk) >= 100 else "0.01")
+    return f"{st}{_dir(t)} {_short(t)} {_rr_short(t)}R · {risk_s}${warn}"
 
 
 def list_screen(tickets: list[tk.Ticket], key: str, page: int = 0) -> Screen:
@@ -142,6 +145,7 @@ def list_screen(tickets: list[tk.Ticket], key: str, page: int = 0) -> Screen:
     lines = [f"{icon} <b>{e(name)}</b> · {len(items)}"]
     if items:
         lines.append(f"Риск по списку: {_fmt_num(total_risk)} $ · сверху самые рискованные")
+        lines.append("В кнопке: 7.6R = R:R, затем риск в $")
         lines.append("Нажмите на тикет, чтобы открыть карточку.")
     else:
         lines.append("Здесь пока пусто.")
@@ -237,17 +241,17 @@ def card(tickets: list[tk.Ticket], key: str, ticket_id: str, notice: str = "") -
     kb: Keyboard = []
     if t.status in (tk.PENDING, tk.DEFERRED):
         kb.append([("✅ Подтвердить", f"A:c:{key}:{tid}"), ("❌ Отклонить", f"A:r:{key}:{tid}")])
-        second = [("⏸ Отложить", f"A:d:{key}:{tid}")] if t.status == tk.PENDING else [("↩ В ожидание", f"A:p:{key}:{tid}")]
+        kb.append([("⏸ Отложить", f"A:d:{key}:{tid}")] if t.status == tk.PENDING
+                  else [("↩ В ожидание", f"A:p:{key}:{tid}")])
     else:
-        second = [("↩ В ожидание", f"A:p:{key}:{tid}")]
-    second += [("✏️ Стоп", f"E:stop:{key}:{tid}"), ("✏️ Тейк", f"E:take:{key}:{tid}")]
-    kb.append(second)
+        kb.append([("↩ В ожидание", f"A:p:{key}:{tid}")])
+    kb.append([("✏️ Стоп", f"E:stop:{key}:{tid}"), ("✏️ Тейк", f"E:take:{key}:{tid}")])
     if t.stop_overridden or t.take_overridden:
         kb.append([("↺ Вернуть согласованные уровни", f"Z:{key}:{tid}")])
     kb.append([
-        ("◀ Пред.", f"T:{key}:{prev.ticket_id}") if prev else (" ", "n"),
-        ("📋 К списку", f"L:{key}:{_page_of(tickets, key, tid)}"),
-        ("След. ▶", f"T:{key}:{nxt.ticket_id}") if nxt else (" ", "n"),
+        ("◀", f"T:{key}:{prev.ticket_id}") if prev else (" ", "n"),
+        ("📋 Список", f"L:{key}:{_page_of(tickets, key, tid)}"),
+        ("▶", f"T:{key}:{nxt.ticket_id}") if nxt else (" ", "n"),
     ])
     kb.append([("🏠 Меню", "h")])
     return Screen(text, kb)
@@ -356,6 +360,24 @@ def parse(data: str | None) -> Route:
     except ValueError:
         pass
     return Route("unknown")
+
+
+# Сколько символов помещается в кнопку без обрезки на узком окне Telegram
+# (десктоп ~ 300px, телефон ~ 360px), в зависимости от числа кнопок в ряду. Эмодзи считается за 2.
+MAX_LABEL = {1: 34, 2: 15, 3: 10, 4: 7}
+
+
+def label_width(text: str) -> int:
+    return sum(2 if ord(ch) > 0x2000 and ch not in "·—→" else (0 if ord(ch) in (0xFE0F, 0x200D) else 1) for ch in text)
+
+
+def labels_fit(screen: Screen) -> list[str]:
+    """Подписи, которые на узком экране будут обрезаны (пустой список — всё помещается)."""
+    bad = []
+    for row in screen.keyboard:
+        limit = MAX_LABEL.get(len(row), 6)
+        bad += [t for t, _ in row if label_width(t) > limit]
+    return bad
 
 
 def check_callback_sizes(screen: Screen) -> bool:
