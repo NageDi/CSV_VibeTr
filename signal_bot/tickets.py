@@ -16,6 +16,8 @@ import io
 import os
 import tempfile
 import threading
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -64,6 +66,65 @@ TAKE_CONFLICT = "В строках тикета разные тейки"
 BLOCKING = (PARSE_ERROR, STOP_MISSING, STOP_CONFLICT, TAKE_CONFLICT)
 
 _write_lock = threading.Lock()
+
+# Межпроцессная блокировка: CSV пишут бот и дашборд. Протокол для любого писателя:
+#   1) создать <csv>.lock атомарно (O_CREAT|O_EXCL), записать в него pid и время;
+#   2) перечитать CSV, изменить, записать во временный файл рядом и os.replace;
+#   3) удалить <csv>.lock.
+# Замок старше LOCK_STALE_SEC считается брошенным и снимается.
+LOCK_TIMEOUT_SEC = 10.0
+LOCK_STALE_SEC = 30.0
+
+
+def lock_path(path: Path) -> Path:
+    return path.with_name(path.name + ".lock")
+
+
+@contextmanager
+def csv_lock(path: Path, timeout: float = LOCK_TIMEOUT_SEC, stale: float = LOCK_STALE_SEC):
+    lp = lock_path(path)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fd = os.open(lp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(f"signal_bot pid={os.getpid()} at={time.time():.0f}\n")
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lp.stat().st_mtime > stale:
+                    lp.unlink(missing_ok=True)
+                    continue
+            except FileNotFoundError:
+                continue
+            if time.monotonic() >= deadline:
+                raise TicketError("CSV сейчас записывает другая программа (дашборд?). Повторите через пару секунд.")
+            time.sleep(0.1)
+    try:
+        yield
+    finally:
+        try:
+            lp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+@contextmanager
+def _locked(path: Path):
+    with _write_lock, csv_lock(path):
+        yield
+
+
+def _replace_with_retry(src: str, dst: Path, attempts: int = 10) -> None:
+    """На Windows os.replace падает, пока файл открыт на чтение другим процессом: пробуем ещё."""
+    for n in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if n == attempts - 1:
+                raise
+            time.sleep(0.2)
 
 
 class TicketError(Exception):
@@ -216,18 +277,25 @@ def _is_excluded(note: str) -> bool:
     return any(m in n for m in EXCLUDE_MARKERS)
 
 
+def ticket_id_for(symbol: str, side: str) -> str:
+    """Id тикета из пары symbol+side: ('NEARUSDT', 'short') -> 'NEAR-SHORT'."""
+    sym, side = symbol.strip().upper(), side.strip().upper()
+    if not sym or not side:
+        return ""
+    if sym.endswith("USDT") and len(sym) > 4:
+        sym = sym[:-4]
+    return f"{sym}-{side}"
+
+
 def _ticket_key(row: dict[str, str], mapping: dict[str, str]) -> str:
     get = lambda c: (row.get(mapping[c]) or "").strip() if c in mapping else ""
     tid = get("ticket_id")
     if tid:
         return tid
-    sym, side = get("symbol"), get("side")
-    if not sym or not side:
+    key = ticket_id_for(get("symbol"), get("side"))
+    if not key:
         raise TicketError(f"Строка без ticket_id и без пары symbol+side: {row}")
-    base = sym.upper()
-    if base.endswith("USDT") and len(base) > 4:
-        base = base[:-4]
-    return f"{base}-{side.upper()}"
+    return key
 
 
 def _row_legs(row: dict[str, str], mapping: dict[str, str]) -> list[Leg]:
@@ -563,7 +631,7 @@ def _write_rows(path: Path, header: list[str], rows: list[dict[str, str]], delim
             w.writeheader()
             for r in rows:
                 w.writerow({k: (r.get(k) or "") for k in new_header})
-        os.replace(tmp, path)
+        _replace_with_retry(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -585,7 +653,7 @@ def set_status(path: str | os.PathLike, ticket_id: str, status: str, by: str,
     if status not in STATUSES:
         raise TicketError(f"Неизвестный статус: {status}")
     path = Path(path)
-    with _write_lock:
+    with _locked(path):
         header, rows, delimiter = _read(path)
         mapping = _resolve_columns(header)
         ticket = next((t for t in _group(rows, mapping) if t.ticket_id == ticket_id), None)
@@ -679,7 +747,7 @@ def set_override(path: str | os.PathLike, ticket_id: str, field_name: str, value
     if err:
         return ConfirmResult(False, False, err)
     path = Path(path)
-    with _write_lock:
+    with _locked(path):
         header, rows, delimiter = _read(path)
         mapping = _resolve_columns(header)
         ticket, _, trial, err = _override_candidate(rows, mapping, ticket_id, field_name, value)

@@ -183,6 +183,7 @@ def test_locked_file_shows_error_screen(real, monkeypatch):
     def boom(*a, **k):
         raise PermissionError("locked")
     monkeypatch.setattr(tk.os, "replace", boom)
+    monkeypatch.setattr(tk.time, "sleep", lambda s: None)
     r = cb(real, "A:c:p:RENDER-LONG")
     assert "Excel" in r.screen.text
     assert tk.find_ticket(real, "RENDER-LONG").status == tk.PENDING

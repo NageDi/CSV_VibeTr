@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup,
@@ -17,12 +18,14 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
                           MessageHandler, filters)
 
 from . import handlers
+from . import inbox
 from . import screens as sc
 from . import tickets as tk
 from .config import Config, ConfigError, load_config
 
 log = logging.getLogger("signal_bot")
 SCREEN_KEY = "screen_msg"   # (chat_id, message_id) живого сообщения
+INBOX_POLL_SEC = 3.0
 
 HELP = (
     "<b>Бот тикетов</b>\n\n"
@@ -174,7 +177,37 @@ def build_app(cfg: Config) -> Application:
                 log.warning("Не удалось разослать тикеты при старте в чат %s: %s. "
                             "Нажмите /start у бота и отправьте /tickets.", cfg.notify_chat_id, exc)
 
-    app = Application.builder().token(cfg.token).post_init(post_init).build()
+    async def inbox_loop(app: Application) -> None:
+        """Раз в INBOX_POLL_SEC применяет действия из дашборда (dashboard_actions.jsonl)."""
+        while True:
+            try:
+                applied = await asyncio.to_thread(inbox.process_inbox, cfg.tickets_csv)
+                if cfg.notify_chat_id is not None:
+                    for r in applied:
+                        if r.changed or not r.ok:
+                            try:
+                                await app.bot.send_message(cfg.notify_chat_id, inbox.notice_text(r))
+                            except TelegramError as exc:
+                                log.warning("Уведомление о действии из дашборда не отправлено: %s", exc)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # цикл не должен умирать из-за одной ошибки
+                log.exception("Ошибка обработки действий из дашборда")
+            await asyncio.sleep(INBOX_POLL_SEC)
+
+    tasks: list[asyncio.Task] = []
+
+    async def start_inbox(app: Application) -> None:
+        await post_init(app)
+        tasks.append(asyncio.get_running_loop().create_task(inbox_loop(app), name="dashboard-inbox"))
+        log.info("Слежу за действиями дашборда: %s", inbox.default_paths(cfg.tickets_csv)[0])
+
+    async def stop_inbox(app: Application) -> None:
+        for t in tasks:
+            t.cancel()
+
+    app = (Application.builder().token(cfg.token)
+           .post_init(start_inbox).post_stop(stop_inbox).build())
     app.add_handler(CommandHandler(["start", "menu"], cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("tickets", list_cmd("p")))
