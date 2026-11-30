@@ -39,10 +39,18 @@ COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "risk_usd": ("risk_usd_position",),
     "rr": ("rr_to_take",),
     "note": ("note", "comment"),
+    "stop_method": ("stop_method",),
+    "margin": ("margin_20x", "margin"),
 }
 REQUIRED_FIELDS = ("symbol", "entry", "take")
 
-STATUS_COLUMNS = ("confirmed", "confirmed_at", "confirmed_by")
+# Статус тикета. confirmed/confirmed_at/confirmed_by оставлены для совместимости (их читает дашборд).
+PENDING, CONFIRMED, REJECTED, DEFERRED = "pending", "confirmed", "rejected", "deferred"
+STATUSES = (PENDING, CONFIRMED, REJECTED, DEFERRED)
+STATUS_LABELS = {PENDING: "ожидает", CONFIRMED: "подтверждён", REJECTED: "отклонён", DEFERRED: "отложен"}
+STATUS_ICONS = {PENDING: "🟡", CONFIRMED: "✅", REJECTED: "❌", DEFERRED: "⏸"}
+STATUS_COLUMNS = ("confirmed", "confirmed_at", "confirmed_by", "status", "status_at", "status_by")
+OVERRIDE_COLUMNS = ("stop_override", "take_override", "override_at", "override_by")
 CONFIRMED_VALUES = {"1", "true", "yes", "y", "да"}
 EXCLUDE_MARKERS = ("exclude", "исключ")
 
@@ -89,6 +97,31 @@ class Ticket:
     confirmed_by: str = ""
     conflicts: tuple[str, ...] = ()
     row_indices: tuple[int, ...] = field(default=(), compare=False, repr=False)
+    all_row_indices: tuple[int, ...] = field(default=(), compare=False, repr=False)
+    status: str = PENDING
+    status_at: str = ""
+    status_by: str = ""
+    stop_agreed: str = ""      # стоп из CSV (до ручной правки)
+    take_agreed: str = ""
+    stop_method: str = ""
+    margin: str = ""
+
+    @property
+    def stop_overridden(self) -> bool:
+        return bool(self.stop_agreed) and self.stop != self.stop_agreed
+
+    @property
+    def take_overridden(self) -> bool:
+        return bool(self.take_agreed) and self.take != self.take_agreed
+
+    @property
+    def position_legs(self) -> tuple[Leg, ...]:
+        """Все лимитки позиции: к выставлению и уже исполненные/исключённые.
+
+        Исключённая лимитка (например, «already executed») не выставляется, но её объём уже
+        в позиции и закрывается тем же стопом, поэтому риск и R:R считаются по всем.
+        """
+        return self.legs + self.excluded_legs
 
     # Совместимость/удобство
     @property
@@ -242,12 +275,24 @@ def _group(rows: list[dict[str, str]], mapping: dict[str, str]) -> list[Ticket]:
             nums = {(_dec(v) if _dec(v) is not None else v) for v in vals}
             return (vals[0] if vals else ""), len(nums) > 1
 
-        stop, stop_conf = uniq("stop")
-        take, take_conf = uniq("take")
+        stop_agreed, stop_conf = uniq("stop")
+        take_agreed, take_conf = uniq("take")
+        all_rows = [rows[i] for i in idxs]
+        stop_ov = next(((r.get("stop_override") or "").strip() for r in all_rows if (r.get("stop_override") or "").strip()), "")
+        take_ov = next(((r.get("take_override") or "").strip() for r in all_rows if (r.get("take_override") or "").strip()), "")
+        stop = stop_ov or stop_agreed
+        take = take_ov or take_agreed
+        if stop_ov:
+            stop_conf = False  # ручной стоп один на весь тикет
+        if take_ov:
+            take_conf = False
         conflicts = tuple(m for m, bad in ((STOP_CONFLICT, stop_conf), (TAKE_CONFLICT, take_conf)) if bad)
         first = rows[idxs[0]]
         status_rows = [rows[i] for i in active_idx]
-        confirmed = bool(status_rows) and all(_is_confirmed(r.get("confirmed")) for r in status_rows)
+        status, status_at, status_by = _group_status(status_rows)
+        confirmed = status == CONFIRMED
+        margins = [_dec(get(rows[i], "margin")) for i in active_idx if get(rows[i], "margin")]
+        margin = _fmt(sum(margins, Decimal(0))) if margins and all(m is not None for m in margins) else ""
         tickets.append(Ticket(
             ticket_id=key,
             symbol=get(first, "symbol"),
@@ -261,12 +306,38 @@ def _group(rows: list[dict[str, str]], mapping: dict[str, str]) -> list[Ticket]:
             risk_usd=uniq("risk_usd")[0],
             rr=uniq("rr")[0],
             confirmed=confirmed,
-            confirmed_at=(status_rows[0].get("confirmed_at") or "").strip() if confirmed else "",
-            confirmed_by=(status_rows[0].get("confirmed_by") or "").strip() if confirmed else "",
+            confirmed_at=status_at if confirmed else "",
+            confirmed_by=status_by if confirmed else "",
             conflicts=conflicts,
             row_indices=tuple(active_idx),
+            all_row_indices=tuple(idxs),
+            status=status,
+            status_at=status_at,
+            status_by=status_by,
+            stop_agreed=stop_agreed,
+            take_agreed=take_agreed,
+            stop_method=get(first, "stop_method"),
+            margin=margin,
         ))
     return tickets
+
+
+def _row_status(r: dict[str, str]) -> tuple[str, str, str]:
+    st = (r.get("status") or "").strip().lower()
+    if st in STATUSES:
+        return st, (r.get("status_at") or "").strip(), (r.get("status_by") or "").strip()
+    if _is_confirmed(r.get("confirmed")):  # файл, подтверждённый старой версией бота
+        return CONFIRMED, (r.get("confirmed_at") or "").strip(), (r.get("confirmed_by") or "").strip()
+    return PENDING, "", ""
+
+
+def _group_status(rows: list[dict[str, str]]) -> tuple[str, str, str]:
+    if not rows:
+        return PENDING, "", ""
+    states = [_row_status(r) for r in rows]
+    if len({s[0] for s in states}) > 1:
+        return PENDING, "", ""  # строки разошлись (правка руками) — считаем ожидающим
+    return states[0]
 
 
 def load_tickets(path: str | os.PathLike, include_fully_excluded: bool = False) -> list[Ticket]:
@@ -277,7 +348,7 @@ def load_tickets(path: str | os.PathLike, include_fully_excluded: bool = False) 
 
 
 def pending_tickets(path: str | os.PathLike) -> list[Ticket]:
-    return [t for t in load_tickets(path) if not t.confirmed]
+    return [t for t in load_tickets(path) if t.status == PENDING]
 
 
 def find_ticket(path: str | os.PathLike, ticket_id: str) -> Ticket | None:
@@ -291,10 +362,11 @@ def effective_entry(ticket: Ticket) -> Decimal | None:
     avg = _dec(ticket.avg_entry) if ticket.avg_entry else None
     if avg:
         return avg
-    prices = [_dec(l.price) for l in ticket.legs]
+    legs = ticket.position_legs
+    prices = [_dec(l.price) for l in legs]
     if not prices or any(p is None for p in prices):
         return None
-    sizes = [_dec(l.size) for l in ticket.legs]
+    sizes = [_dec(l.size) for l in legs]
     if all(s is not None and s > 0 for s in sizes):
         if ticket.size_unit == "USDT":
             # размер в USDT: средняя = сумма USDT / сумма монет
@@ -317,7 +389,25 @@ def risk_metrics(ticket: Ticket) -> dict[str, Decimal] | None:
     }
     if risk:
         out["rr"] = (reward / risk).quantize(Decimal("0.01"))
+    usd = position_risk_usd(ticket)
+    if usd is not None:
+        out["risk_usd"] = usd
     return out
+
+
+def position_risk_usd(ticket: Ticket) -> Decimal | None:
+    """Убыток в USDT, если сработает стоп: сумма по всем лимиткам позиции qty × |цена − стоп|."""
+    stop = _dec(ticket.stop)
+    if stop is None:
+        return None
+    total = Decimal(0)
+    for leg in ticket.position_legs:
+        p, q = _dec(leg.price), _dec(leg.size)
+        if p is None or q is None or p == 0:
+            return None
+        coins = q / p if ticket.size_unit == "USDT" else q
+        total += coins * abs(p - stop)
+    return total.quantize(Decimal("0.01"))
 
 
 def validate_levels(ticket: Ticket) -> list[str]:
@@ -351,50 +441,149 @@ def _short_price(d: Decimal) -> str:
 def format_ticket_message(ticket: Ticket) -> str:
     side = ticket.side.upper() if ticket.side else "—"
     unit = f" {ticket.size_unit}" if ticket.size_unit else ""
-    lines = [f"Тикет {ticket.ticket_id}: {ticket.symbol} {side}"]
+    st = ticket.status
+    lines = [f"{STATUS_ICONS[st]} {ticket.ticket_id} · {ticket.symbol} {side} · {STATUS_LABELS[st]}"]
+    if ticket.status_at and st != PENDING:
+        lines.append(f"   {ticket.status_at} ({ticket.status_by})")
+    lines.append("")
+    lines.append("К выставлению:")
     for n, leg in enumerate(ticket.legs, 1):
-        size = f", размер {leg.size}{unit}" if leg.size else ""
-        lines.append(f"Лимитка {leg.limit_no or n}: {leg.price}{size}")
-    for leg in ticket.excluded_legs:
-        lines.append(f"Лимитка {leg.limit_no or '?'}: {leg.price} — ИСКЛЮЧЕНА ({leg.note})")
-    lines += [f"Стоп: {ticket.stop or '—'}", f"Тейк: {ticket.take or '—'}", f"Размер: {ticket.size or '—'}"]
+        size = f" × {leg.size}{unit}" if leg.size else ""
+        lines.append(f"  • L{leg.limit_no or n}  {leg.price}{size}")
+    if ticket.excluded_legs:
+        lines.append("Не выставлять (уже в позиции / исключено):")
+        for leg in ticket.excluded_legs:
+            size = f" × {leg.size}{unit}" if leg.size else ""
+            lines.append(f"  • L{leg.limit_no or '?'}  {leg.price}{size} — {leg.note}")
+    method = f" ({ticket.stop_method})" if ticket.stop_method and not ticket.stop_overridden else ""
+    stop_line = f"Стоп: {ticket.stop or '—'}{method}"
+    if ticket.stop_overridden:
+        stop_line += f"  ✏️ вручную, согласовано {ticket.stop_agreed}"
+    take_line = f"Тейк: {ticket.take or '—'}"
+    if ticket.take_overridden:
+        take_line += f"  ✏️ вручную, было {ticket.take_agreed}"
+    lines += ["", stop_line, take_line, f"Объём к выставлению: {ticket.size or '—'}{unit}"]
+    if ticket.margin:
+        lines.append(f"Маржа (20x): {ticket.margin} $")
     m = risk_metrics(ticket)
     if m:
         rr = f", R:R {m['rr']}" if "rr" in m else ""
-        lines.append(f"Средняя {_short_price(m['avg_entry'])}: до стопа {m['stop_pct']}%, до тейка {m['take_pct']}%{rr}")
-    if ticket.risk_usd:
+        scope = "Позиция целиком" if ticket.excluded_legs else "Средняя"
+        lines.append(f"{scope}: {_short_price(m['avg_entry'])}, до стопа {m['stop_pct']}%, до тейка {m['take_pct']}%{rr}")
+        if "risk_usd" in m:
+            ref = f" (по расчёту стопов {ticket.risk_usd} $)" if ticket.risk_usd and not ticket.stop_overridden else ""
+            lines.append(f"Убыток при стопе: {m['risk_usd']} ${ref}")
+    elif ticket.risk_usd:
         lines.append(f"Риск по расчёту стопов: {ticket.risk_usd} $")
     for w in validate_levels(ticket):
         lines.append(f"⚠ {w}")
-    if ticket.confirmed:
-        lines.append(f"✅ Подтверждён {ticket.confirmed_at} ({ticket.confirmed_by})")
-    else:
-        lines.append("Ордер на биржу НЕ отправляется. Подтверждение только отмечает тикет в CSV.")
+    lines.append("")
+    lines.append("На биржу бот ничего не отправляет: статус только записывается в CSV.")
     return "\n".join(lines)
 
 
-def make_callback_data(ticket_id: str) -> str:
-    data = CALLBACK_PREFIX + ticket_id
+def summarize(tickets: list[Ticket]) -> dict:
+    """Сводка для /summary: число тикетов по статусам и риск в USDT."""
+    by = {s: [] for s in STATUSES}
+    for t in tickets:
+        by[t.status].append(t)
+
+    def risk_sum(ts):
+        vals = [position_risk_usd(t) for t in ts]
+        return sum((v for v in vals if v is not None), Decimal(0)).quantize(Decimal("0.01"))
+
+    risky = [(position_risk_usd(t), t) for t in tickets if t.status in (PENDING, CONFIRMED)]
+    risky = [x for x in risky if x[0] is not None]
+    top = max(risky, key=lambda x: x[0]) if risky else None
+    return {
+        "total": len(tickets),
+        "counts": {s: len(v) for s, v in by.items()},
+        "risk": {s: risk_sum(v) for s, v in by.items()},
+        "warnings": sum(1 for t in tickets if validate_levels(t)),
+        "top": (top[1].ticket_id, top[0]) if top else None,
+    }
+
+
+def format_summary(tickets: list[Ticket]) -> str:
+    s = summarize(tickets)
+    c, r = s["counts"], s["risk"]
+    lines = [f"Сводка: {s['total']} тикетов", ""]
+    for st in STATUSES:
+        lines.append(f"{STATUS_ICONS[st]} {STATUS_LABELS[st].capitalize()}: {c[st]}  · риск {r[st]} $")
+    lines.append("")
+    lines.append(f"Риск, если все подтверждённые и ожидающие уйдут в стоп: {r[CONFIRMED] + r[PENDING]} $")
+    if s["top"]:
+        lines.append(f"Самый большой риск: {s['top'][0]} — {s['top'][1]} $")
+    if s["warnings"]:
+        lines.append(f"⚠ Тикетов с предупреждениями: {s['warnings']}")
+    return "\n".join(lines)
+
+
+ACTIONS = {"c": CONFIRMED, "r": REJECTED, "d": DEFERRED, "p": PENDING}
+UI_ACTIONS = {"s": "edit_stop", "t": "edit_take", "u": "refresh", "x": "clear_overrides"}
+
+
+def make_callback_data(ticket_id: str, action: str = "c") -> str:
+    data = f"{action}:{ticket_id}"
     if len(data.encode("utf-8")) > MAX_CALLBACK_BYTES:
         raise TicketError(f"ticket_id слишком длинный для кнопки Telegram: {ticket_id}")
     return data
 
 
-def parse_callback_data(data: str | None) -> str | None:
-    if not data or not data.startswith(CALLBACK_PREFIX):
+def parse_action(data: str | None) -> tuple[str, str] | None:
+    """'c:PENGU-LONG' -> ('c', 'PENGU-LONG'). Старый формат 'confirm:<id>' тоже понимается."""
+    if not data:
         return None
-    return data[len(CALLBACK_PREFIX):] or None
+    if data.startswith(CALLBACK_PREFIX):
+        tid = data[len(CALLBACK_PREFIX):]
+        return ("c", tid) if tid else None
+    action, sep, tid = data.partition(":")
+    if not sep or not tid or action not in {**ACTIONS, **UI_ACTIONS}:
+        return None
+    return action, tid
+
+
+def parse_callback_data(data: str | None) -> str | None:
+    parsed = parse_action(data)
+    return parsed[1] if parsed and parsed[0] == "c" else None
 
 
 # ---------- запись ----------
 
-def confirm_ticket(path: str | os.PathLike, ticket_id: str, confirmed_by: str,
-                   now: datetime | None = None) -> ConfirmResult:
-    """Помечает подтверждёнными все активные строки тикета. Повтор ничего не меняет.
+def _now_str(now: datetime | None) -> str:
+    return (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S+00:00")
 
+
+def _write_rows(path: Path, header: list[str], rows: list[dict[str, str]], delimiter: str, extra: tuple[str, ...]) -> None:
+    new_header = header + [c for c in extra if c not in header]
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=new_header, delimiter=delimiter, extrasaction="ignore")
+            w.writeheader()
+            for r in rows:
+                w.writerow({k: (r.get(k) or "") for k in new_header})
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def _extra_columns(header: list[str]) -> tuple[str, ...]:
+    """Статусные колонки всегда; колонки правок — только если они уже есть."""
+    return STATUS_COLUMNS + tuple(c for c in OVERRIDE_COLUMNS if c in header)
+
+
+def set_status(path: str | os.PathLike, ticket_id: str, status: str, by: str,
+               now: datetime | None = None) -> ConfirmResult:
+    """Меняет статус тикета во всех его активных строках. Исключённые строки не трогаются.
+
+    Подтверждение запрещено, если у тикета нет стопа или уровни не разбираются.
     Запись атомарная (временный файл + os.replace); остальные колонки и порядок строк сохраняются.
-    Исключённые лимитки (exclude в note) не трогаются.
     """
+    if status not in STATUSES:
+        raise TicketError(f"Неизвестный статус: {status}")
     path = Path(path)
     with _write_lock:
         header, rows, delimiter = _read(path)
@@ -404,28 +593,84 @@ def confirm_ticket(path: str | os.PathLike, ticket_id: str, confirmed_by: str,
             return ConfirmResult(False, False, f"Тикет {ticket_id} не найден в CSV")
         if not ticket.legs:
             return ConfirmResult(False, False, f"Тикет {ticket_id}: все лимитки исключены", ticket)
-        if ticket.confirmed:
-            return ConfirmResult(True, True, f"Тикет {ticket_id} уже подтверждён {ticket.confirmed_at}", ticket)
-        blocking = [p for p in validate_levels(ticket) if p in BLOCKING]
-        if blocking:
-            return ConfirmResult(False, False, f"Тикет {ticket_id} не подтверждён: {'; '.join(blocking).lower()}", ticket)
+        label = STATUS_LABELS[status]
+        if ticket.status == status:
+            return ConfirmResult(True, True, f"Тикет {ticket_id} уже {label}", ticket)
+        if status == CONFIRMED:
+            blocking = [p for p in validate_levels(ticket) if p in BLOCKING]
+            if blocking:
+                return ConfirmResult(False, False, f"Тикет {ticket_id} не подтверждён: {'; '.join(blocking).lower()}", ticket)
 
-        ts = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S+00:00")
+        ts = _now_str(now)
         for i in ticket.row_indices:
-            rows[i]["confirmed"], rows[i]["confirmed_at"], rows[i]["confirmed_by"] = "1", ts, confirmed_by
-        new_header = header + [c for c in STATUS_COLUMNS if c not in header]
-
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-                w = csv.DictWriter(fh, fieldnames=new_header, delimiter=delimiter, extrasaction="ignore")
-                w.writeheader()
-                for r in rows:
-                    w.writerow({k: (r.get(k) or "") for k in new_header})
-            os.replace(tmp, path)
-        except BaseException:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-            raise
+            r = rows[i]
+            r["status"] = status
+            r["status_at"] = ts if status != PENDING else ""
+            r["status_by"] = by if status != PENDING else ""
+            r["confirmed"] = "1" if status == CONFIRMED else ""
+            r["confirmed_at"] = ts if status == CONFIRMED else ""
+            r["confirmed_by"] = by if status == CONFIRMED else ""
+        _write_rows(path, header, rows, delimiter, _extra_columns(header))
         updated = next(t for t in _group(rows, mapping) if t.ticket_id == ticket_id)
-        return ConfirmResult(True, False, f"Тикет {ticket_id} подтверждён {ts}. На биржу ничего не отправлено.", updated)
+        tail = " На биржу ничего не отправлено." if status == CONFIRMED else ""
+        return ConfirmResult(True, False, f"Тикет {ticket_id}: {label}.{tail}", updated)
+
+
+def confirm_ticket(path: str | os.PathLike, ticket_id: str, confirmed_by: str,
+                   now: datetime | None = None) -> ConfirmResult:
+    res = set_status(path, ticket_id, CONFIRMED, confirmed_by, now)
+    if res.ok and not res.already:
+        ts = res.ticket.status_at
+        return ConfirmResult(True, False, f"Тикет {ticket_id} подтверждён {ts}. На биржу ничего не отправлено.", res.ticket)
+    if res.already:
+        return ConfirmResult(True, True, f"Тикет {ticket_id} уже подтверждён {res.ticket.status_at}", res.ticket)
+    return res
+
+
+def set_override(path: str | os.PathLike, ticket_id: str, field_name: str, value: str | None,
+                 by: str, now: datetime | None = None) -> ConfirmResult:
+    """Ручная правка стопа или тейка. value=None сбрасывает правку к согласованному значению.
+
+    Исходные stop_agreed/take_100d_extreme не меняются: правка пишется в stop_override/take_override.
+    Новый уровень должен быть по правильную сторону от входа. Если тикет был подтверждён,
+    он возвращается в «ожидает»: подтверждение относилось к старым параметрам.
+    """
+    if field_name not in ("stop", "take"):
+        raise TicketError(f"Править можно только stop или take, а не {field_name}")
+    col = f"{field_name}_override"
+    if value is not None:
+        d = _dec(value)
+        if d is None or d <= 0:
+            return ConfirmResult(False, False, f"«{value}» не похоже на цену. Пришлите число, например 0.00575")
+        value = value.strip().replace(",", ".")
+    path = Path(path)
+    with _write_lock:
+        header, rows, delimiter = _read(path)
+        mapping = _resolve_columns(header)
+        ticket = next((t for t in _group(rows, mapping) if t.ticket_id == ticket_id), None)
+        if ticket is None:
+            return ConfirmResult(False, False, f"Тикет {ticket_id} не найден в CSV")
+        trial = [dict(r) for r in rows]
+        for i in ticket.all_row_indices:
+            trial[i][col] = value or ""
+        candidate = next(t for t in _group(trial, mapping) if t.ticket_id == ticket_id)
+        problems = validate_levels(candidate)
+        if problems:
+            return ConfirmResult(False, False, f"Не сохранено: {'; '.join(problems).lower()}", ticket)
+        ts = _now_str(now)
+        for i in ticket.all_row_indices:
+            trial[i]["override_at"] = ts
+            trial[i]["override_by"] = by
+        reset = ticket.status == CONFIRMED
+        if reset:
+            for i in ticket.row_indices:
+                r = trial[i]
+                r["status"], r["status_at"], r["status_by"] = PENDING, "", ""
+                r["confirmed"] = r["confirmed_at"] = r["confirmed_by"] = ""
+        _write_rows(path, header, trial, delimiter, STATUS_COLUMNS + OVERRIDE_COLUMNS)
+        updated = next(t for t in _group(trial, mapping) if t.ticket_id == ticket_id)
+        what = "Стоп" if field_name == "stop" else "Тейк"
+        msg = f"{what} {ticket_id}: {value}" if value else f"{what} {ticket_id} возвращён к согласованному"
+        if reset:
+            msg += ". Подтверждение снято, подтвердите заново"
+        return ConfirmResult(True, False, msg, updated)

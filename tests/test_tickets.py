@@ -69,7 +69,10 @@ def test_missing_file_error(tmp_path):
 def test_risk_metrics_uses_average_of_two_limits():
     m = tk.risk_metrics(mk("long", ["100", "90"], "85", "125"))
     # средний вход (100+90)/2 = 95; риск 10 -> 10.53%; профит 30 -> 31.58%; R:R 3
-    assert m == {"avg_entry": Decimal(95), "stop_pct": Decimal("10.53"), "take_pct": Decimal("31.58"), "rr": Decimal("3.00")}
+    assert {k: m[k] for k in ("avg_entry", "stop_pct", "take_pct", "rr")} == {
+        "avg_entry": Decimal(95), "stop_pct": Decimal("10.53"), "take_pct": Decimal("31.58"), "rr": Decimal("3.00")}
+    # убыток при стопе: 1 монета × (100−85) + 1 × (90−85) = 20
+    assert m["risk_usd"] == Decimal("20.00")
 
 
 def test_effective_entry_usdt_sizes_is_coin_weighted():
@@ -98,7 +101,7 @@ def test_validate_levels(side, stop, take, expected):
 
 def test_format_message_has_all_params(csv_path):
     msg = tk.format_ticket_message(tk.load_tickets(csv_path)[0])
-    for s in ("TT-01", "LTCUSDT", "LONG", "Лимитка 1: 82.40, размер 50 USDT", "Лимитка 2: 80.10", "Стоп: 77.60", "Тейк: 104.90", "Размер: 100 USDT", "НЕ отправляется"):
+    for s in ("TT-01", "LTCUSDT", "LONG", "L1  82.40 × 50 USDT", "L2  80.10 × 50 USDT", "ожидает", "Стоп: 77.60", "Тейк: 104.90", "Объём к выставлению: 100 USDT", "ничего не отправляет"):
         assert s in msg
 
 
@@ -107,7 +110,7 @@ def test_callback_roundtrip_and_limit():
     assert tk.parse_callback_data("other:1") is None
     assert tk.parse_callback_data(None) is None
     with pytest.raises(tk.TicketError):
-        tk.make_callback_data("x" * 60)
+        tk.make_callback_data("x" * 63)
 
 
 def test_confirm_writes_csv_and_keeps_columns(csv_path):
@@ -117,7 +120,7 @@ def test_confirm_writes_csv_and_keeps_columns(csv_path):
     with open(csv_path, encoding="utf-8", newline="") as fh:
         rows = list(csv.DictReader(fh))
     header = csv_path.read_text(encoding="utf-8").splitlines()[0]
-    assert header == before + ",confirmed,confirmed_at,confirmed_by"
+    assert header == before + ",confirmed,confirmed_at,confirmed_by,status,status_at,status_by"
     assert [r["ticket_id"] for r in rows] == ["TT-01", "TT-02", "TT-03"]
     assert rows[1]["confirmed"] == "1"
     assert rows[1]["confirmed_at"] == "2026-11-29 12:00:00+00:00"
@@ -149,7 +152,7 @@ def test_confirm_refuses_unparseable_levels(tmp_path):
 def test_confirm_keeps_semicolon_delimiter(tmp_path):
     p = write(tmp_path, "id;symbol;side;entry;stop;take;size\n1;A;long;1;0.9;2;1\n")
     tk.confirm_ticket(p, "1", "a", now=NOW)
-    assert p.read_text(encoding="utf-8").splitlines()[0] == "id;symbol;side;entry;stop;take;size;confirmed;confirmed_at;confirmed_by"
+    assert p.read_text(encoding="utf-8").splitlines()[0] == "id;symbol;side;entry;stop;take;size;confirmed;confirmed_at;confirmed_by;status;status_at;status_by"
 
 
 def test_handler_rejects_foreign_user(csv_path):
@@ -161,7 +164,7 @@ def test_handler_rejects_foreign_user(csv_path):
 def test_handler_confirms_for_allowed_user(csv_path):
     out = handlers.handle_confirm(str(csv_path), "confirm:TT-01", 42, "dima", frozenset({42}))
     assert "подтверждён" in out.answer and not out.keep_button
-    assert "✅ Подтверждён" in out.new_text
+    assert "· подтверждён" in out.new_text
     assert tk.find_ticket(csv_path, "TT-01").confirmed_by == "dima (42)"
 
 
@@ -215,7 +218,7 @@ def test_real_format_excludes_executed_leg():
     assert [l.limit_no for l in p.excluded_legs] == ["1"]
     assert p.size == "1600"
     msg = tk.format_ticket_message(p)
-    assert "ИСКЛЮЧЕНА" in msg and "Лимитка 2: 0.0285" in msg
+    assert "Не выставлять" in msg and "L2  0.0285 × 1600" in msg
 
 
 def test_real_format_confirm_marks_only_active_rows(tmp_path):
