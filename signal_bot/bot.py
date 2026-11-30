@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 from . import handlers
@@ -80,6 +80,11 @@ def build_app(cfg: Config) -> Application:
                 log.info("Отправлено тикетов при старте: %d", n)
             except tk.TicketError as exc:
                 log.error("Ошибка чтения CSV при старте: %s", exc)
+            except TelegramError as exc:
+                # Например, «Chat not found»: пользователь ещё не нажал /start у бота.
+                # Бот продолжает работать, тикеты можно запросить командой /tickets.
+                log.warning("Не удалось разослать тикеты при старте в чат %s: %s. "
+                            "Нажмите /start у бота и отправьте /tickets.", cfg.notify_chat_id, exc)
 
     app = Application.builder().token(cfg.token).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
