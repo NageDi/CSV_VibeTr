@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import csv
 import io
+import logging
 import os
 import tempfile
 import threading
@@ -48,9 +49,17 @@ REQUIRED_FIELDS = ("symbol", "entry", "take")
 
 # Статус тикета. confirmed/confirmed_at/confirmed_by оставлены для совместимости (их читает дашборд).
 PENDING, CONFIRMED, REJECTED, DEFERRED = "pending", "confirmed", "rejected", "deferred"
-STATUSES = (PENDING, CONFIRMED, REJECTED, DEFERRED)
-STATUS_LABELS = {PENDING: "ожидает", CONFIRMED: "подтверждён", REJECTED: "отклонён", DEFERRED: "отложен"}
-STATUS_ICONS = {PENDING: "🟡", CONFIRMED: "✅", REJECTED: "❌", DEFERRED: "⏸"}
+FILLED = "filled"   # «В позиции»: лимитки исполнились. Отмечает пользователь, бот биржу не опрашивает.
+STATUSES = (PENDING, CONFIRMED, FILLED, REJECTED, DEFERRED)
+STATUS_LABELS = {PENDING: "ожидает", CONFIRMED: "подтверждён", FILLED: "в позиции",
+                 REJECTED: "отклонён", DEFERRED: "отложен"}
+STATUS_ICONS = {PENDING: "🟡", CONFIRMED: "✅", FILLED: "📈", REJECTED: "❌", DEFERRED: "⏸"}
+
+# Журнал действий рядом с CSV: одна строка на каждое изменение статуса или уровня.
+ACTION_LOG_NAME = "tickets_actions_log.csv"
+ACTION_LOG_COLUMNS = ("ts", "ticket_id", "field", "old", "new", "by", "source")
+SOURCES = ("telegram", "dashboard", "dashboard-link")
+_log = logging.getLogger("signal_bot.tickets")
 STATUS_COLUMNS = ("confirmed", "confirmed_at", "confirmed_by", "status", "status_at", "status_by")
 OVERRIDE_COLUMNS = ("stop_override", "take_override", "override_at", "override_by")
 CONFIRMED_VALUES = {"1", "true", "yes", "y", "да"}
@@ -560,7 +569,7 @@ def summarize(tickets: list[Ticket]) -> dict:
         vals = [position_risk_usd(t) for t in ts]
         return sum((v for v in vals if v is not None), Decimal(0)).quantize(Decimal("0.01"))
 
-    risky = [(position_risk_usd(t), t) for t in tickets if t.status in (PENDING, CONFIRMED)]
+    risky = [(position_risk_usd(t), t) for t in tickets if t.status in (PENDING, CONFIRMED, FILLED)]
     risky = [x for x in risky if x[0] is not None]
     top = max(risky, key=lambda x: x[0]) if risky else None
     return {
@@ -579,7 +588,8 @@ def format_summary(tickets: list[Ticket]) -> str:
     for st in STATUSES:
         lines.append(f"{STATUS_ICONS[st]} {STATUS_LABELS[st].capitalize()}: {c[st]}  · риск {r[st]} $")
     lines.append("")
-    lines.append(f"Риск, если все подтверждённые и ожидающие уйдут в стоп: {r[CONFIRMED] + r[PENDING]} $")
+    lines.append(f"Риск, если все в позиции, подтверждённые и ожидающие уйдут в стоп: "
+                 f"{r[FILLED] + r[CONFIRMED] + r[PENDING]} $")
     if s["top"]:
         lines.append(f"Самый большой риск: {s['top'][0]} — {s['top'][1]} $")
     if s["warnings"]:
@@ -643,8 +653,28 @@ def _extra_columns(header: list[str]) -> tuple[str, ...]:
     return STATUS_COLUMNS + tuple(c for c in OVERRIDE_COLUMNS if c in header)
 
 
+def action_log_path(path: str | os.PathLike) -> Path:
+    return Path(path).with_name(ACTION_LOG_NAME)
+
+
+def _append_action_log(path: Path, entries: list[tuple[str, str, str, str, str, str, str]]) -> None:
+    """Дописывает строки в журнал. Вызывается под блокировкой CSV. Ошибка журнала не отменяет действие."""
+    if not entries:
+        return
+    log_path = action_log_path(path)
+    try:
+        new = not log_path.exists() or log_path.stat().st_size == 0
+        with open(log_path, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(ACTION_LOG_COLUMNS)
+            w.writerows(entries)
+    except OSError as exc:
+        _log.warning("Журнал действий %s не записан: %s", log_path.name, exc)
+
+
 def set_status(path: str | os.PathLike, ticket_id: str, status: str, by: str,
-               now: datetime | None = None) -> ConfirmResult:
+               now: datetime | None = None, source: str = "telegram") -> ConfirmResult:
     """Меняет статус тикета во всех его активных строках. Исключённые строки не трогаются.
 
     Подтверждение запрещено, если у тикета нет стопа или уровни не разбираются.
@@ -675,10 +705,12 @@ def set_status(path: str | os.PathLike, ticket_id: str, status: str, by: str,
             r["status"] = status
             r["status_at"] = ts if status != PENDING else ""
             r["status_by"] = by if status != PENDING else ""
-            r["confirmed"] = "1" if status == CONFIRMED else ""
-            r["confirmed_at"] = ts if status == CONFIRMED else ""
-            r["confirmed_by"] = by if status == CONFIRMED else ""
+            if status != FILLED:   # «в позиции» сохраняет отметку о том, кто и когда подтвердил
+                r["confirmed"] = "1" if status == CONFIRMED else ""
+                r["confirmed_at"] = ts if status == CONFIRMED else ""
+                r["confirmed_by"] = by if status == CONFIRMED else ""
         _write_rows(path, header, rows, delimiter, _extra_columns(header))
+        _append_action_log(path, [(ts, ticket_id, "status", ticket.status, status, by, source)])
         updated = next(t for t in _group(rows, mapping) if t.ticket_id == ticket_id)
         tail = " На биржу ничего не отправлено." if status == CONFIRMED else ""
         return ConfirmResult(True, False, f"Тикет {ticket_id}: {label}.{tail}", updated)
@@ -734,7 +766,7 @@ def preview_override(path: str | os.PathLike, ticket_id: str, field_name: str,
 
 
 def set_override(path: str | os.PathLike, ticket_id: str, field_name: str, value: str | None,
-                 by: str, now: datetime | None = None) -> ConfirmResult:
+                 by: str, now: datetime | None = None, source: str = "telegram") -> ConfirmResult:
     """Ручная правка стопа или тейка. value=None сбрасывает правку к согласованному значению.
 
     Исходные stop_agreed/take_100d_extreme не меняются: правка пишется в stop_override/take_override.
@@ -767,6 +799,11 @@ def set_override(path: str | os.PathLike, ticket_id: str, field_name: str, value
                 r["confirmed"] = r["confirmed_at"] = r["confirmed_by"] = ""
         _write_rows(path, header, trial, delimiter, STATUS_COLUMNS + OVERRIDE_COLUMNS)
         updated = next(t for t in _group(trial, mapping) if t.ticket_id == ticket_id)
+        old_v, new_v = (ticket.stop, updated.stop) if field_name == "stop" else (ticket.take, updated.take)
+        entries = [(ts, ticket_id, field_name, old_v or "", new_v or "", by, source)]
+        if reset:
+            entries.append((ts, ticket_id, "status", CONFIRMED, PENDING, by, source))
+        _append_action_log(path, entries)
         what = "Стоп" if field_name == "stop" else "Тейк"
         msg = f"{what} {ticket_id}: {value}" if value else f"{what} {ticket_id} возвращён к согласованному"
         if reset:

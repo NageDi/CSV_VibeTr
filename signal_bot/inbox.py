@@ -88,7 +88,7 @@ def process_inbox(csv_path: str | os.PathLike, inbox: Path | None = None, done: 
             results.append(Applied(aid, tid, status, False, "Неизвестный статус или тикет", False))
         else:
             try:
-                res = tk.set_status(csv_path, tid, status, str(a.get("source") or "dashboard"))
+                res = tk.set_status(csv_path, tid, status, str(a.get("source") or "dashboard"), source="dashboard")
             except tk.TicketError as exc:
                 if "другая программа" in str(exc):
                     break  # CSV занят: попробуем на следующем проходе, id не помечаем

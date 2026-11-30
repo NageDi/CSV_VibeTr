@@ -32,13 +32,15 @@ Keyboard = list[list[Button]]
 LISTS: dict[str, tuple[str, str, object]] = {
     "p": ("Ожидают", "🟡", lambda t: t.status == tk.PENDING),
     "c": ("Подтверждённые", "✅", lambda t: t.status == tk.CONFIRMED),
+    "f": ("В позиции", "📈", lambda t: t.status == tk.FILLED),
     "d": ("Отложенные", "⏸", lambda t: t.status == tk.DEFERRED),
     "r": ("Отклонённые", "❌", lambda t: t.status == tk.REJECTED),
     "w": ("Требуют внимания", "⚠", lambda t: bool(tk.validate_levels(t))),
     "a": ("Все тикеты", "📋", lambda t: True),
 }
-ACTIONS = {"c": tk.CONFIRMED, "r": tk.REJECTED, "d": tk.DEFERRED, "p": tk.PENDING}
-ACTION_DONE = {"c": "✅ Подтверждён", "r": "❌ Отклонён", "d": "⏸ Отложен", "p": "↩ Возвращён в ожидание"}
+ACTIONS = {"c": tk.CONFIRMED, "f": tk.FILLED, "r": tk.REJECTED, "d": tk.DEFERRED, "p": tk.PENDING}
+ACTION_DONE = {"c": "✅ Подтверждён", "f": "📈 Отмечен: в позиции", "r": "❌ Отклонён", "d": "⏸ Отложен",
+               "p": "↩ Возвращён в ожидание"}
 
 # Постоянная клавиатура внизу чата
 REPLY_HOME, REPLY_PENDING, REPLY_RISK = "🏠 Меню", "🟡 Ожидают", "📊 Риск"
@@ -99,11 +101,11 @@ def ordered(tickets: list[tk.Ticket], key: str) -> list[tk.Ticket]:
 def home(tickets: list[tk.Ticket]) -> Screen:
     s = tk.summarize(tickets)
     c = s["counts"]
-    work = s["risk"][tk.PENDING] + s["risk"][tk.CONFIRMED]
+    work = s["risk"][tk.PENDING] + s["risk"][tk.CONFIRMED] + s["risk"][tk.FILLED]
     warn = len(ordered(tickets, "w"))
     lines = [
         f"📋 <b>Тикеты</b> · всего {s['total']}",
-        f"🟡 {c['pending']} ожидают · ✅ {c['confirmed']} · ⏸ {c['deferred']} · ❌ {c['rejected']}",
+        f"🟡 {c['pending']} ожидают · ✅ {c['confirmed']} · 📈 {c['filled']} · ⏸ {c['deferred']} · ❌ {c['rejected']}",
         "",
         f"Риск в работе: <b>{_fmt_num(work)} $</b>",
     ]
@@ -115,12 +117,12 @@ def home(tickets: list[tk.Ticket]) -> Screen:
     # Число впереди, слова короткие: на узком экране Telegram обрезает конец подписи.
     kb: Keyboard = [
         [(f"🟡 {c['pending']} ждут", "L:p:0"), (f"✅ {c['confirmed']} подтв.", "L:c:0")],
-        [(f"⏸ {c['deferred']} отлож.", "L:d:0"), (f"❌ {c['rejected']} откл.", "L:r:0")],
+        [(f"📈 {c['filled']} в поз.", "L:f:0"), (f"⏸ {c['deferred']} отлож.", "L:d:0")],
+        [(f"❌ {c['rejected']} откл.", "L:r:0")],
     ]
-    row = [("📊 Риск", "R")]
+    kb[-1].append(("📊 Риск", "R"))
     if warn:
-        row.insert(0, (f"⚠ {warn} внимание", "L:w:0"))
-    kb.append(row)
+        kb.append([(f"⚠ {warn} требуют внимания", "L:w:0")])
     kb.append([(f"📋 Все {s['total']}", "L:a:0"), ("🔄 Обновить", "h")])
     return Screen("\n".join(lines), kb)
 
@@ -243,6 +245,8 @@ def card(tickets: list[tk.Ticket], key: str, ticket_id: str, notice: str = "") -
         kb.append([("✅ Подтвердить", f"A:c:{key}:{tid}"), ("❌ Отклонить", f"A:r:{key}:{tid}")])
         kb.append([("⏸ Отложить", f"A:d:{key}:{tid}")] if t.status == tk.PENDING
                   else [("↩ В ожидание", f"A:p:{key}:{tid}")])
+    elif t.status == tk.CONFIRMED:
+        kb.append([("📈 В позиции", f"A:f:{key}:{tid}"), ("↩ В ожидание", f"A:p:{key}:{tid}")])
     else:
         kb.append([("↩ В ожидание", f"A:p:{key}:{tid}")])
     kb.append([("✏️ Стоп", f"E:stop:{key}:{tid}"), ("✏️ Тейк", f"E:take:{key}:{tid}")])

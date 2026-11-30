@@ -73,7 +73,7 @@ def open_card(csv_path: str, ticket_id: str) -> Reply:
     return Reply(screen=sc.card(ts, "a", tid), new_message=True)
 
 
-DEEP_LINK_STATUSES = {tk.CONFIRMED, tk.REJECTED, tk.DEFERRED, tk.PENDING}
+DEEP_LINK_STATUSES = set(tk.STATUSES)
 DEEP_LINK_BY = "dashboard-link"
 
 
@@ -108,7 +108,7 @@ def handle_start_payload(csv_path: str, payload: str | None, user_id: int | None
         return Reply("Нет доступа")
     status, tid = parsed
     try:
-        res = tk.set_status(csv_path, tid, status, DEEP_LINK_BY)
+        res = tk.set_status(csv_path, tid, status, DEEP_LINK_BY, source="dashboard-link")
         ts = _load(csv_path)
     except (tk.TicketError, OSError) as exc:
         return Reply(f"🖥 Из дашборда не применено ({tid}): {exc}", _error_screen(exc), True)

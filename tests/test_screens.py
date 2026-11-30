@@ -252,3 +252,17 @@ def test_deep_link_denied_and_unknown(real):
     r = handlers.handle_start_payload(real, "dash_rejected_NEARUSDT_SHORT", 42, ME)
     assert "не применено" in r.answer and "не найден" in r.answer
     assert handlers.handle_start_payload(real, None, 42, ME) is None
+
+
+def test_filled_flow_in_ui(real):
+    cb(real, "A:c:a:RENDER-LONG")
+    s = sc.card(tk.load_tickets(real), "a", "RENDER-LONG")
+    datas = [d for row in s.keyboard for _, d in row]
+    assert "A:f:a:RENDER-LONG" in datas
+    r = cb(real, "A:f:a:RENDER-LONG")
+    assert "в позиции" in r.screen.text
+    h = sc.home(tk.load_tickets(real))
+    assert ("📈 1 в поз.", "L:f:0") in [b for row in h.keyboard for b in row]
+    assert sc.labels_fit(h) == [] and sc.labels_fit(sc.list_screen(tk.load_tickets(real), "f")) == []
+    link = handlers.handle_start_payload(real, "dash_filled_RENDERUSDT_SHORT", 42, ME)
+    assert link.answer == "🖥 Из дашборда: 📈 RENDER-SHORT — в позиции"

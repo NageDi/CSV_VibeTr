@@ -55,7 +55,7 @@ def test_partial_line_waits(real):
 def test_bad_lines_are_skipped(real):
     box, done = inbox.default_paths(real)
     box.write_text("not json\n" + json.dumps({"id": "2", "symbol": "XUSDT", "side": "LONG", "status": "confirmed"}) + "\n"
-                   + json.dumps({"id": "3", "symbol": "RENDERUSDT", "side": "LONG", "status": "filled"}) + "\n",
+                   + json.dumps({"id": "3", "symbol": "RENDERUSDT", "side": "LONG", "status": "exploded"}) + "\n",
                    encoding="utf-8")
     res = inbox.process_inbox(real)
     assert [r.ok for r in res] == [False, False]

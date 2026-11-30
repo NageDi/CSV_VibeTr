@@ -36,6 +36,7 @@
 |---|---|
 | ✅ Подтвердить | `status=confirmed`, `confirmed=1`. Нельзя без стопа или при несогласованных уровнях |
 | ❌ Отклонить / ⏸ Отложить | `status=rejected` / `deferred` |
+| 📈 В позиции (на подтверждённом тикете) | `status=filled`: лимитки исполнились. Отмечаете вы, бот биржу не опрашивает. Отметка подтверждения (`confirmed*`) сохраняется |
 | ↩ В ожидание | `status=pending`, отметки подтверждения стираются |
 | ✏️ Стоп / ✏️ Тейк | бот просит прислать число. Новый уровень проверяется (стоп лонга ниже всех лимиток и т. п.), затем показывается предпросмотр «было → станет» (стоп, % до стопа, R:R, убыток в $) с кнопками 💾 Сохранить и ✖ Отмена. Сохраняется в `stop_override` / `take_override`, исходные `stop_agreed` и `take_100d_extreme` не меняются. Правка снимает подтверждение |
 | ↺ Вернуть согласованные уровни | убирает ручные правки |
@@ -51,7 +52,7 @@
 при стопе считаются по всем лимиткам позиции, а «объём к выставлению» и маржа только по активным.
 Так цифры бота совпадают с `stop_dist_pct_from_avg`, `rr_to_take` и `risk_usd_position` из расчёта стопов.
 
-Колонки, которые бот дописывает в CSV: `status`, `status_at`, `status_by` (`pending|confirmed|rejected|deferred`),
+Колонки, которые бот дописывает в CSV: `status`, `status_at`, `status_by` (`pending|confirmed|filled|rejected|deferred`),
 `confirmed`, `confirmed_at`, `confirmed_by` (для совместимости), а после первой правки уровней
 `stop_override`, `take_override`, `override_at`, `override_by`.
 
@@ -129,7 +130,7 @@ CSV пишет только бот. Дашборд не трогает CSV, а �
 {"id": "<uuid>", "ts": "2026-11-30T01:40:00Z", "symbol": "NEARUSDT", "side": "SHORT", "status": "confirmed", "source": "dashboard"}
 ```
 
-`status` принимает значения `confirmed`, `rejected`, `deferred` или `pending`. Каждые 3 секунды бот применяет новые строки той же
+`status` принимает значения `confirmed`, `filled`, `rejected`, `deferred` или `pending`. Каждые 3 секунды бот применяет новые строки той же
 функцией, что и кнопки (`status_by` = `source`), и складывает обработанные id в `dashboard_actions.done`.
 Если задан `TELEGRAM_NOTIFY_CHAT_ID`, бот присылает в Telegram «🖥 Из дашборда: ✅ NEAR-SHORT — подтверждён».
 Незаконченная последняя строка ждёт следующего прохода. Бот перечитывает CSV при каждом действии, поэтому
@@ -144,9 +145,18 @@ CSV пишет только бот. Дашборд не трогает CSV, а �
 Когда у дашборда нет доступа к диску (открыт в обычном браузере), кнопка дашборда открывает ссылку
 `https://t.me/<username_бота>?start=dash_<status>_<SYMBOL>_<SIDE>`, например
 `dash_confirmed_NEARUSDT_SHORT`. После нажатия «Start» бот применяет статус
-(`confirmed`, `rejected`, `deferred` или `pending`) с `status_by=dashboard-link`, отвечает
+(`confirmed`, `filled`, `rejected`, `deferred` или `pending`) с `status_by=dashboard-link`, отвечает
 «🖥 Из дашборда: ✅ NEAR-SHORT — подтверждён» и показывает карточку. Ссылка срабатывает только у
 пользователей из `TELEGRAM_ALLOWED_USER_IDS`. Имя бота выводится в лог при старте.
+
+### Журнал действий
+
+Рядом с CSV бот ведёт `tickets_actions_log.csv` (UTF-8, дописывается, не переписывается):
+`ts, ticket_id, field, old, new, by, source`. `field` — `status`, `stop` или `take`;
+`source` — `telegram`, `dashboard` (через `dashboard_actions.jsonl`) или `dashboard-link` (ссылка `?start=`).
+Правка уровня у подтверждённого тикета даёт две строки: сам уровень и `status confirmed → pending`.
+Повторное нажатие того же статуса в журнал не попадает. Если журнал занят (открыт в Excel),
+действие всё равно применяется, а в лог бота пишется предупреждение.
 
 ## Тесты
 

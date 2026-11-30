@@ -80,7 +80,7 @@ def test_old_bot_confirmed_file_is_read_as_confirmed(tmp_path):
 
 def test_unknown_status_rejected(real):
     with pytest.raises(tk.TicketError):
-        tk.set_status(real, "RENDER-LONG", "filled", "a")
+        tk.set_status(real, "RENDER-LONG", "exploded", "a")
 
 
 # ---------- правка стопа и тейка ----------
@@ -126,10 +126,62 @@ def test_summary(real):
     tk.confirm_ticket(real, "RENDER-LONG", "a", NOW)
     tk.set_status(real, "RENDER-SHORT", tk.REJECTED, "a", NOW)
     s = tk.summarize(tk.load_tickets(real))
-    assert s["counts"] == {"pending": 1, "confirmed": 1, "rejected": 1, "deferred": 0}
+    assert s["counts"] == {"pending": 1, "confirmed": 1, "rejected": 1, "deferred": 0, "filled": 0}
     # RENDER-LONG: 15·(3.20−3.02) + 15·(3.05−3.02) = 2.70 + 0.45 = 3.15
     assert s["risk"]["confirmed"] == Decimal("3.15")
     text = tk.format_summary(tk.load_tickets(real))
     assert "Подтверждён: 1" in text and "Отклонён: 1" in text
 
 
+
+
+# ---------- «В позиции» и журнал действий ----------
+
+def _log_rows(real):
+    import csv as _csv
+    with open(tk.action_log_path(real), encoding="utf-8-sig", newline="") as f:
+        return list(_csv.DictReader(f))
+
+
+def test_filled_keeps_confirmation_and_counts_in_work_risk(real):
+    tk.set_status(real, "RENDER-LONG", tk.CONFIRMED, "dima")
+    res = tk.set_status(real, "RENDER-LONG", tk.FILLED, "dima")
+    assert res.ok
+    t = next(t for t in tk.load_tickets(real) if t.ticket_id == "RENDER-LONG")
+    assert t.status == tk.FILLED
+    import csv as _csv
+    with open(real, encoding="utf-8-sig", newline="") as f:
+        rows = [r for r in _csv.DictReader(f) if r["symbol"] == "RENDERUSDT" and r["side"] == "LONG"]
+    assert all(r["confirmed"] == "1" and r["confirmed_by"] == "dima" for r in rows)  # отметка подтверждения остаётся
+    s = tk.summarize(tk.load_tickets(real))
+    assert s["counts"]["filled"] == 1
+
+
+def test_action_log_records_status_and_levels(real):
+    assert not tk.action_log_path(real).exists()
+    tk.set_status(real, "RENDER-LONG", tk.CONFIRMED, "dima")
+    tk.set_status(real, "RENDER-LONG", tk.CONFIRMED, "dima")          # повтор — без записи
+    tk.set_status(real, "RENDER-SHORT", tk.DEFERRED, "x", source="dashboard")
+    tk.set_override(real, "RENDER-LONG", "stop", "3.00", "dima")      # снимает подтверждение
+    rows = _log_rows(real)
+    assert list(rows[0].keys()) == list(tk.ACTION_LOG_COLUMNS)
+    got = [(r["ticket_id"], r["field"], r["old"], r["new"], r["by"], r["source"]) for r in rows]
+    assert got == [
+        ("RENDER-LONG", "status", "pending", "confirmed", "dima", "telegram"),
+        ("RENDER-SHORT", "status", "pending", "deferred", "x", "dashboard"),
+        ("RENDER-LONG", "stop", "3.02", "3.00", "dima", "telegram"),
+        ("RENDER-LONG", "status", "confirmed", "pending", "dima", "telegram"),
+    ]
+    assert all(r["ts"] for r in rows)
+
+
+def test_action_log_failure_does_not_block(real, monkeypatch):
+    import builtins
+    real_open = builtins.open
+
+    def flaky(file, *a, **kw):
+        if str(file).endswith(tk.ACTION_LOG_NAME):
+            raise PermissionError("busy")
+        return real_open(file, *a, **kw)
+    monkeypatch.setattr(builtins, "open", flaky)
+    assert tk.set_status(real, "RENDER-LONG", tk.REJECTED, "dima").ok
