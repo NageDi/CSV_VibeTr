@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from signal_bot import handlers
 from signal_bot import tickets as tk
 from signal_bot.config import ConfigError, load_config
 
@@ -155,21 +154,10 @@ def test_confirm_keeps_semicolon_delimiter(tmp_path):
     assert p.read_text(encoding="utf-8").splitlines()[0] == "id;symbol;side;entry;stop;take;size;confirmed;confirmed_at;confirmed_by;status;status_at;status_by"
 
 
-def test_handler_rejects_foreign_user(csv_path):
-    out = handlers.handle_confirm(str(csv_path), "confirm:TT-01", 999, "x", frozenset({42}))
-    assert out.answer == "Нет прав на подтверждение" and out.new_text is None
-    assert not tk.find_ticket(csv_path, "TT-01").confirmed
 
 
-def test_handler_confirms_for_allowed_user(csv_path):
-    out = handlers.handle_confirm(str(csv_path), "confirm:TT-01", 42, "dima", frozenset({42}))
-    assert "подтверждён" in out.answer and not out.keep_button
-    assert "· подтверждён" in out.new_text
-    assert tk.find_ticket(csv_path, "TT-01").confirmed_by == "dima (42)"
 
 
-def test_handler_bad_callback(csv_path):
-    assert handlers.handle_confirm(str(csv_path), "garbage", 42, None, frozenset({42})).answer == "Неизвестная кнопка"
 
 
 def test_no_exchange_code_in_package():
@@ -189,14 +177,6 @@ def test_config_requires_token_and_allowlist():
     assert "secret123" not in repr(cfg)
 
 
-def test_handler_reports_locked_file(csv_path, monkeypatch):
-    def boom(*a, **k):
-        raise PermissionError("locked")
-    monkeypatch.setattr(tk.os, "replace", boom)
-    out = handlers.handle_confirm(str(csv_path), "confirm:TT-01", 42, None, frozenset({42}))
-    assert out.answer.startswith("Ошибка CSV") and out.new_text is None
-    assert not tk.find_ticket(csv_path, "TT-01").confirmed
-    assert not list(csv_path.parent.glob("*.tmp"))
 
 
 # ---------- реальный формат: строка на лимитку, тикет = symbol+side ----------

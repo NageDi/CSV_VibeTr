@@ -627,6 +627,44 @@ def confirm_ticket(path: str | os.PathLike, ticket_id: str, confirmed_by: str,
     return res
 
 
+def _override_candidate(rows, mapping, ticket_id, field_name, value):
+    ticket = next((t for t in _group(rows, mapping) if t.ticket_id == ticket_id), None)
+    if ticket is None:
+        return None, None, None, f"Тикет {ticket_id} не найден в CSV"
+    col = f"{field_name}_override"
+    trial = [dict(r) for r in rows]
+    for i in ticket.all_row_indices:
+        trial[i][col] = value or ""
+    candidate = next(t for t in _group(trial, mapping) if t.ticket_id == ticket_id)
+    problems = validate_levels(candidate)
+    if problems:
+        return ticket, candidate, trial, f"Не сохранено: {'; '.join(problems).lower()}"
+    return ticket, candidate, trial, None
+
+
+def _clean_value(value: str | None) -> tuple[str | None, str | None]:
+    if value is None:
+        return None, None
+    d = _dec(value)
+    if d is None or d <= 0:
+        return None, f"«{value}» не похоже на цену. Пришлите число, например 0.00575"
+    return value.strip().replace(",", ".").replace(" ", ""), None
+
+
+def preview_override(path: str | os.PathLike, ticket_id: str, field_name: str,
+                     value: str | None) -> tuple[Ticket | None, Ticket | None, str | None]:
+    """(было, станет, ошибка) без записи в файл."""
+    if field_name not in ("stop", "take"):
+        raise TicketError(f"Править можно только stop или take, а не {field_name}")
+    value, err = _clean_value(value)
+    if err:
+        return None, None, err
+    header, rows, _ = _read(Path(path))
+    mapping = _resolve_columns(header)
+    before, after, _, err = _override_candidate(rows, mapping, ticket_id, field_name, value)
+    return before, after, err
+
+
 def set_override(path: str | os.PathLike, ticket_id: str, field_name: str, value: str | None,
                  by: str, now: datetime | None = None) -> ConfirmResult:
     """Ручная правка стопа или тейка. value=None сбрасывает правку к согласованному значению.
@@ -637,26 +675,18 @@ def set_override(path: str | os.PathLike, ticket_id: str, field_name: str, value
     """
     if field_name not in ("stop", "take"):
         raise TicketError(f"Править можно только stop или take, а не {field_name}")
-    col = f"{field_name}_override"
-    if value is not None:
-        d = _dec(value)
-        if d is None or d <= 0:
-            return ConfirmResult(False, False, f"«{value}» не похоже на цену. Пришлите число, например 0.00575")
-        value = value.strip().replace(",", ".")
+    value, err = _clean_value(value)
+    if err:
+        return ConfirmResult(False, False, err)
     path = Path(path)
     with _write_lock:
         header, rows, delimiter = _read(path)
         mapping = _resolve_columns(header)
-        ticket = next((t for t in _group(rows, mapping) if t.ticket_id == ticket_id), None)
+        ticket, _, trial, err = _override_candidate(rows, mapping, ticket_id, field_name, value)
         if ticket is None:
-            return ConfirmResult(False, False, f"Тикет {ticket_id} не найден в CSV")
-        trial = [dict(r) for r in rows]
-        for i in ticket.all_row_indices:
-            trial[i][col] = value or ""
-        candidate = next(t for t in _group(trial, mapping) if t.ticket_id == ticket_id)
-        problems = validate_levels(candidate)
-        if problems:
-            return ConfirmResult(False, False, f"Не сохранено: {'; '.join(problems).lower()}", ticket)
+            return ConfirmResult(False, False, err)
+        if err:
+            return ConfirmResult(False, False, err, ticket)
         ts = _now_str(now)
         for i in ticket.all_row_indices:
             trial[i]["override_at"] = ts

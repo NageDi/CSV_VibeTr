@@ -1,192 +1,196 @@
-"""Запуск Telegram-бота. Показ тикетов, статусы и правка уровней в CSV. Без биржи.
+"""Запуск Telegram-бота: экраны тикетов, статусы и правка уровней в CSV. Без биржи.
 
     python -m signal_bot.bot
+
+Интерфейс — одно «живое» сообщение, которое меняется на месте (главная → список → карточка),
+плюс постоянная клавиатура внизу чата и меню команд. Логика экранов — в screens.py и handlers.py.
 """
 from __future__ import annotations
 
 import logging
 
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup,
+                      Update)
+from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 
 from . import handlers
+from . import screens as sc
 from . import tickets as tk
 from .config import Config, ConfigError, load_config
 
 log = logging.getLogger("signal_bot")
+SCREEN_KEY = "screen_msg"   # (chat_id, message_id) живого сообщения
 
 HELP = (
-    "Бот тикетов. На биржу он ничего не отправляет: всё записывается только в CSV.\n\n"
-    "/tickets — ожидающие тикеты\n"
-    "/all — все тикеты\n"
-    "/summary — сводка по статусам и риску\n"
-    "/ticket <id> — один тикет, например /ticket PENGU-LONG\n"
-    "/menu — кнопки списков\n"
-    "/cancel — отменить ввод стопа или тейка\n\n"
-    "Кнопки на карточке: подтвердить, отклонить, отложить, вернуть в ожидание, "
-    "изменить стоп или тейк, обновить."
+    "<b>Бот тикетов</b>\n\n"
+    "Всё управление кнопками: 🏠 Меню → список → карточка тикета.\n"
+    "На карточке: ✅ подтвердить, ❌ отклонить, ⏸ отложить, ✏️ изменить стоп или тейк, "
+    "◀ ▶ соседние тикеты.\n\n"
+    "/start — меню\n/tickets — ожидающие\n/all — все\n/summary — риск\n"
+    "/ticket PENGU-LONG — один тикет\n/cancel — отменить правку\n\n"
+    "<i>На биржу бот ничего не отправляет: статусы пишутся только в CSV.</i>"
 )
 
 
-def _markup(kb: handlers.Keyboard | None) -> InlineKeyboardMarkup | None:
+def _markup(kb: sc.Keyboard | None) -> InlineKeyboardMarkup | None:
     if not kb:
         return None
     return InlineKeyboardMarkup([[InlineKeyboardButton(t, callback_data=d) for t, d in row] for row in kb])
 
 
-async def _send_card(bot, chat_id: int, t: tk.Ticket) -> None:
-    await bot.send_message(chat_id, tk.format_ticket_message(t), reply_markup=_markup(handlers.ticket_keyboard(t)))
+REPLY_MARKUP = ReplyKeyboardMarkup(sc.REPLY_KEYBOARD, resize_keyboard=True, is_persistent=True)
 
 
-async def _send_list(bot, chat_id: int, cfg: Config, key: str) -> int:
-    if key == "summary":
-        await bot.send_message(chat_id, tk.format_summary(tk.load_tickets(cfg.tickets_csv)),
-                               reply_markup=_markup(handlers.menu_keyboard()))
-        return 0
-    items = handlers.list_tickets(cfg.tickets_csv, key)
-    for t in items:
-        await _send_card(bot, chat_id, t)
-    if not items:
-        await bot.send_message(chat_id, f"{handlers.LIST_FILTERS[key][0]}: нет тикетов.",
-                               reply_markup=_markup(handlers.menu_keyboard()))
-    return len(items)
+async def _send_screen(bot, chat_id: int, screen: sc.Screen, user_data: dict | None) -> None:
+    msg = await bot.send_message(chat_id, screen.text, parse_mode=ParseMode.HTML,
+                                 reply_markup=_markup(screen.keyboard))
+    if user_data is not None:
+        user_data[SCREEN_KEY] = (chat_id, msg.message_id)
 
 
-async def _send_tickets(bot, chat_id: int, cfg: Config, only_pending: bool = True) -> int:
-    return await _send_list(bot, chat_id, cfg, "pending" if only_pending else "all")
+async def _edit_or_send(bot, chat_id: int, message_id: int | None, screen: sc.Screen, user_data: dict) -> None:
+    if message_id is not None:
+        try:
+            await bot.edit_message_text(screen.text, chat_id=chat_id, message_id=message_id,
+                                        parse_mode=ParseMode.HTML, reply_markup=_markup(screen.keyboard))
+            user_data[SCREEN_KEY] = (chat_id, message_id)
+            return
+        except BadRequest as exc:
+            if "not modified" in str(exc).lower():
+                return
+            log.info("Сообщение не изменить (%s), присылаю новое", exc)
+    await _send_screen(bot, chat_id, screen, user_data)
 
 
 def build_app(cfg: Config) -> Application:
-    async def guard(update: Update) -> bool:
-        user = update.effective_user
-        if not handlers.is_allowed(user.id if user else None, cfg.allowed_user_ids):
-            await update.effective_message.reply_text("Нет доступа.")
-            return False
-        return True
+    def allowed(update: Update) -> bool:
+        u = update.effective_user
+        return handlers.is_allowed(u.id if u else None, cfg.allowed_user_ids)
 
-    async def safe(update: Update, coro) -> None:
-        try:
-            await coro
-        except tk.TicketError as exc:
-            await update.effective_message.reply_text(f"Ошибка чтения CSV: {exc}")
+    async def deny(update: Update) -> None:
+        await update.effective_message.reply_text("Нет доступа.")
 
-    async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not await guard(update):
-            return
-        await update.effective_message.reply_text(HELP, reply_markup=_markup(handlers.menu_keyboard()))
+    async def show(update: Update, context: ContextTypes.DEFAULT_TYPE, reply: handlers.Reply) -> None:
+        if reply.screen is not None:
+            await _send_screen(context.bot, update.effective_chat.id, reply.screen, context.user_data)
+
+    async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not allowed(update):
+            return await deny(update)
+        context.user_data.pop(handlers.EDIT_KEY, None)
+        await update.effective_message.reply_text("Клавиатура внизу: 🏠 Меню, 🟡 Ожидают, 📊 Риск.",
+                                                  reply_markup=REPLY_MARKUP)
+        await show(update, context, handlers.home(cfg.tickets_csv))
+
+    async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not allowed(update):
+            return await deny(update)
+        await update.effective_message.reply_text(HELP, parse_mode=ParseMode.HTML, reply_markup=REPLY_MARKUP)
 
     def list_cmd(key: str):
         async def cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-            if await guard(update):
-                await safe(update, _send_list(context.bot, update.effective_chat.id, cfg, key))
+            if not allowed(update):
+                return await deny(update)
+            context.user_data.pop(handlers.EDIT_KEY, None)
+            await show(update, context, handlers.open_list(cfg.tickets_csv, key))
         return cmd
 
+    async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not allowed(update):
+            return await deny(update)
+        await show(update, context, handlers.open_risk(cfg.tickets_csv))
+
     async def cmd_ticket(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not await guard(update):
-            return
+        if not allowed(update):
+            return await deny(update)
         if not context.args:
             await update.effective_message.reply_text("Укажите id, например /ticket PENGU-LONG")
             return
-        tid = context.args[0].strip().upper()
-        try:
-            t = tk.find_ticket(cfg.tickets_csv, tid)
-        except tk.TicketError as exc:
-            await update.effective_message.reply_text(f"Ошибка чтения CSV: {exc}")
-            return
-        if t is None:
-            await update.effective_message.reply_text(f"Тикет {tid} не найден")
-            return
-        await _send_card(context.bot, update.effective_chat.id, t)
+        await show(update, context, handlers.open_card(cfg.tickets_csv, context.args[0]))
 
     async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not await guard(update):
-            return
-        had = context.user_data.pop("awaiting", None)
-        await update.effective_message.reply_text("Ввод отменён." if had else "Нечего отменять.")
+        if not allowed(update):
+            return await deny(update)
+        had = context.user_data.pop(handlers.EDIT_KEY, None)
+        await update.effective_message.reply_text("Правка отменена." if had else "Нечего отменять.")
 
     async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         q = update.callback_query
         user = q.from_user
-        out = handlers.handle_callback(cfg.tickets_csv, q.data, user.id if user else None,
-                                       user.username if user else None, cfg.allowed_user_ids)
-        await q.answer(out.answer[:190])
-        log.info("callback user=%s data=%s -> %s", user.id if user else None, q.data, out.answer)
-        if out.new_text is not None:
-            try:
-                await q.edit_message_text(out.new_text, reply_markup=_markup(out.keyboard))
-            except BadRequest as exc:  # например, «message is not modified»
-                log.warning("Не удалось обновить сообщение: %s", exc)
-        if out.awaiting:
-            context.user_data["awaiting"] = out.awaiting
-            context.user_data["card"] = (q.message.chat_id, q.message.message_id) if q.message else None
-        if out.prompt:
-            await context.bot.send_message(q.message.chat_id, out.prompt)
-        if out.send_list:
-            try:
-                await _send_list(context.bot, q.message.chat_id, cfg, out.send_list)
-            except tk.TicketError as exc:
-                await context.bot.send_message(q.message.chat_id, f"Ошибка чтения CSV: {exc}")
+        reply = handlers.handle_callback(cfg.tickets_csv, q.data, user.id if user else None,
+                                         user.username if user else None, cfg.allowed_user_ids,
+                                         context.user_data)
+        try:
+            await q.answer(reply.answer[:190] or None)
+        except TelegramError:
+            pass
+        if q.data and q.data.startswith(("A:", "S", "Z", "confirm:", "c:", "r:", "d:", "p:")):
+            log.info("callback user=%s data=%s -> %s", user.id if user else None, q.data, reply.answer)
+        if reply.screen is not None and q.message is not None:
+            await _edit_or_send(context.bot, q.message.chat_id, q.message.message_id, reply.screen, context.user_data)
 
     async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        awaiting = context.user_data.get("awaiting")
-        if not awaiting:
-            if await guard(update):
-                await update.effective_message.reply_text("Не понял. /help — список команд.")
-            return
         user = update.effective_user
-        out = handlers.handle_text(cfg.tickets_csv, awaiting, update.effective_message.text or "",
-                                   user.id if user else None, user.username if user else None,
-                                   cfg.allowed_user_ids)
-        log.info("edit user=%s ticket=%s field=%s -> %s", user.id if user else None, *awaiting, out.reply)
-        if out.done:
-            context.user_data.pop("awaiting", None)
-        await update.effective_message.reply_text(out.reply)
-        if out.ticket is not None:
-            card = context.user_data.pop("card", None)
-            text, markup = tk.format_ticket_message(out.ticket), _markup(handlers.ticket_keyboard(out.ticket))
-            try:
-                if card:
-                    await context.bot.edit_message_text(text, chat_id=card[0], message_id=card[1], reply_markup=markup)
-                else:
-                    raise BadRequest("no card")
-            except BadRequest:
-                await update.effective_message.reply_text(text, reply_markup=markup)
+        reply = handlers.handle_text(cfg.tickets_csv, update.effective_message.text or "",
+                                     user.id if user else None, user.username if user else None,
+                                     cfg.allowed_user_ids, context.user_data)
+        if reply.screen is None:
+            return
+        chat_id = update.effective_chat.id
+        if reply.new_message:
+            await _send_screen(context.bot, chat_id, reply.screen, context.user_data)
+            return
+        # число при правке: убираем его из чата и показываем предпросмотр на месте живого сообщения
+        try:
+            await update.effective_message.delete()
+        except TelegramError:
+            pass
+        live = context.user_data.get(SCREEN_KEY)
+        await _edit_or_send(context.bot, chat_id, live[1] if live and live[0] == chat_id else None,
+                            reply.screen, context.user_data)
 
     async def post_init(app: Application) -> None:
         try:
             await app.bot.set_my_commands([
-                BotCommand("tickets", "Ожидающие тикеты"), BotCommand("summary", "Сводка и риск"),
-                BotCommand("all", "Все тикеты"), BotCommand("menu", "Кнопки списков"),
-                BotCommand("ticket", "Один тикет по id"), BotCommand("cancel", "Отменить ввод"),
+                BotCommand("start", "Меню"), BotCommand("tickets", "Ожидающие тикеты"),
+                BotCommand("summary", "Риск по статусам"), BotCommand("all", "Все тикеты"),
+                BotCommand("ticket", "Один тикет по id"), BotCommand("cancel", "Отменить правку"),
                 BotCommand("help", "Справка"),
             ])
         except TelegramError as exc:
             log.warning("Не удалось установить меню команд: %s", exc)
         if cfg.notify_chat_id is not None:
             try:
-                n = await _send_tickets(app.bot, cfg.notify_chat_id, cfg)
-                log.info("Отправлено тикетов при старте: %d", n)
+                ts = tk.load_tickets(cfg.tickets_csv)
+                await _send_screen(app.bot, cfg.notify_chat_id, sc.home(ts), None)
+                log.info("Отправлено тикетов при старте: %d", len(tk.pending_tickets(cfg.tickets_csv)))
             except tk.TicketError as exc:
                 log.error("Ошибка чтения CSV при старте: %s", exc)
             except TelegramError as exc:
                 # Например, «Chat not found»: пользователь ещё не нажал /start у бота.
-                # Бот продолжает работать, тикеты можно запросить командой /tickets.
                 log.warning("Не удалось разослать тикеты при старте в чат %s: %s. "
                             "Нажмите /start у бота и отправьте /tickets.", cfg.notify_chat_id, exc)
 
     app = Application.builder().token(cfg.token).post_init(post_init).build()
-    app.add_handler(CommandHandler(["start", "help"], start))
-    app.add_handler(CommandHandler("menu", start))
-    app.add_handler(CommandHandler("tickets", list_cmd("pending")))
-    app.add_handler(CommandHandler("all", list_cmd("all")))
-    app.add_handler(CommandHandler("summary", list_cmd("summary")))
+    app.add_handler(CommandHandler(["start", "menu"], cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("tickets", list_cmd("p")))
+    app.add_handler(CommandHandler("all", list_cmd("a")))
+    app.add_handler(CommandHandler("summary", cmd_summary))
     app.add_handler(CommandHandler("ticket", cmd_ticket))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     return app
+
+
+async def _send_tickets(bot, chat_id: int, cfg: Config, only_pending: bool = True) -> int:
+    """Совместимость: присылает главный экран вместо пачки карточек."""
+    await _send_screen(bot, chat_id, sc.home(tk.load_tickets(cfg.tickets_csv)), None)
+    return len(tk.pending_tickets(cfg.tickets_csv))
 
 
 def main() -> None:

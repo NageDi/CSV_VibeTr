@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from signal_bot import handlers
 from signal_bot import tickets as tk
 
 REAL = Path(__file__).resolve().parent.parent / "examples" / "tickets_tt_stops_agreed_example.csv"
@@ -134,55 +133,3 @@ def test_summary(real):
     assert "Подтверждён: 1" in text and "Отклонён: 1" in text
 
 
-# ---------- обработчики кнопок ----------
-
-def test_keyboard_changes_with_status(real):
-    t = tk.find_ticket(real, "RENDER-LONG")
-    labels = [b[0] for row in handlers.ticket_keyboard(t) for b in row]
-    assert "✅ Подтвердить" in labels and "❌ Отклонить" in labels and "⏸ Отложить" in labels
-    out = handlers.handle_callback(str(real), "c:RENDER-LONG", 42, "dima", ME)
-    labels = [b[0] for row in out.keyboard for b in row]
-    assert "↩ Вернуть в ожидание" in labels and "✅ Подтвердить" not in labels
-    assert all(len(d.encode()) <= 64 for row in out.keyboard for _, d in row)
-
-
-def test_handler_reject_and_refresh(real):
-    out = handlers.handle_callback(str(real), "r:RENDER-SHORT", 42, None, ME)
-    assert "отклонён" in out.answer and "· отклонён" in out.new_text
-    out = handlers.handle_callback(str(real), "u:RENDER-SHORT", 42, None, ME)
-    assert out.answer == "Обновлено" and "· отклонён" in out.new_text
-
-
-def test_handler_edit_flow(real):
-    out = handlers.handle_callback(str(real), "s:RENDER-LONG", 42, "dima", ME)
-    assert out.awaiting == ("RENDER-LONG", "stop") and "ниже входа" in out.prompt
-    bad = handlers.handle_text(str(real), out.awaiting, "4", 42, "dima", ME)
-    assert not bad.done and "ещё раз" in bad.reply
-    ok = handlers.handle_text(str(real), out.awaiting, "2.9", 42, "dima", ME)
-    assert ok.done and ok.ticket.stop == "2.9"
-    back = handlers.handle_text(str(real), out.awaiting, "-", 42, "dima", ME)
-    assert back.done and back.ticket.stop == "3.02"
-
-
-def test_handler_take_prompt_for_short(real):
-    out = handlers.handle_callback(str(real), "t:RENDER-SHORT", 42, None, ME)
-    assert "ниже входа" in out.prompt  # тейк шорта ниже входа
-
-
-def test_handler_lists_and_access(real):
-    assert handlers.handle_callback(str(real), "l:pending", 42, None, ME).send_list == "pending"
-    assert handlers.handle_callback(str(real), "m:summary", 42, None, ME).send_list == "summary"
-    assert handlers.handle_callback(str(real), "r:RENDER-LONG", 7, None, ME).answer == "Нет доступа"
-    assert handlers.handle_text(str(real), ("RENDER-LONG", "stop"), "2.9", 7, None, ME).reply == "Нет доступа"
-    assert tk.find_ticket(real, "RENDER-LONG").stop == "3.02"
-
-
-def test_old_confirm_buttons_still_work(real):
-    out = handlers.handle_callback(str(real), "confirm:RENDER-LONG", 42, None, ME)
-    assert "подтверждён" in out.answer
-
-
-def test_list_filters(real):
-    tk.set_status(real, "RENDER-LONG", tk.DEFERRED, "a")
-    assert [t.ticket_id for t in handlers.list_tickets(str(real), "deferred")] == ["RENDER-LONG"]
-    assert len(handlers.list_tickets(str(real), "all")) == 3

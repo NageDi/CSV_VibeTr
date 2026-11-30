@@ -1,43 +1,24 @@
-"""Логика команд и кнопок без зависимости от Telegram (для тестов).
+"""Контроллер бота без зависимости от Telegram (для тестов).
 
-Бот ничего не отправляет на биржу: все действия только меняют статус или параметры тикета в CSV.
+По нажатию или тексту возвращает, какой экран показать. Состояние пользователя (идёт ли правка
+уровня) хранится в обычном dict, в боте это context.user_data.
+Бот ничего не отправляет на биржу.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
+from . import screens as sc
 from . import tickets as tk
 
-# Кнопка: (текст, callback_data). Клавиатура: ряды кнопок.
-Button = tuple[str, str]
-Keyboard = list[list[Button]]
-
-LIST_FILTERS = {
-    "pending": ("Ожидают", lambda t: t.status == tk.PENDING),
-    "confirmed": ("Подтверждённые", lambda t: t.status == tk.CONFIRMED),
-    "deferred": ("Отложенные", lambda t: t.status == tk.DEFERRED),
-    "rejected": ("Отклонённые", lambda t: t.status == tk.REJECTED),
-    "warn": ("С предупреждениями", lambda t: bool(tk.validate_levels(t))),
-    "all": ("Все", lambda t: True),
-}
+EDIT_KEY = "edit"   # {"tid", "field", "list", "value"?}
 
 
 @dataclass(frozen=True)
-class CallbackOutcome:
-    answer: str                         # всплывающий ответ на нажатие
-    new_text: str | None = None         # новый текст карточки (None — не менять)
-    keyboard: Keyboard | None = None    # новая клавиатура карточки
-    keep_button: bool = True            # совместимость: True, если карточка не изменилась
-    prompt: str | None = None           # вопрос, который бот отправит отдельным сообщением
-    awaiting: tuple[str, str] | None = None  # (ticket_id, "stop"|"take") — ждём ввод числа
-    send_list: str | None = None        # ключ из LIST_FILTERS — прислать список тикетов
-
-
-@dataclass(frozen=True)
-class TextOutcome:
-    reply: str
-    ticket: tk.Ticket | None = None
-    done: bool = True  # False — продолжаем ждать ввод
+class Reply:
+    answer: str = ""              # всплывающая подсказка на нажатие (callback)
+    screen: sc.Screen | None = None
+    new_message: bool = False     # True — прислать новым сообщением, иначе изменить текущее
 
 
 def is_allowed(user_id: int | None, allowed: frozenset[int]) -> bool:
@@ -48,114 +29,128 @@ def who(user_id: int | None, username: str | None) -> str:
     return f"{username} ({user_id})" if username else str(user_id)
 
 
-def ticket_keyboard(t: tk.Ticket) -> Keyboard:
-    cb = lambda a: tk.make_callback_data(t.ticket_id, a)  # noqa: E731
-    rows: Keyboard = []
-    if t.status == tk.PENDING:
-        rows.append([("✅ Подтвердить", cb("c")), ("❌ Отклонить", cb("r"))])
-        rows.append([("⏸ Отложить", cb("d"))])
-    elif t.status == tk.DEFERRED:
-        rows.append([("✅ Подтвердить", cb("c")), ("❌ Отклонить", cb("r"))])
-        rows.append([("↩ В ожидание", cb("p"))])
-    else:  # подтверждён или отклонён
-        rows.append([("↩ Вернуть в ожидание", cb("p"))])
-    edit = [("✏️ Стоп", cb("s")), ("✏️ Тейк", cb("t"))]
-    if t.stop_overridden or t.take_overridden:
-        edit.append(("↺ Сбросить правки", cb("x")))
-    rows.append(edit)
-    rows.append([("🔄 Обновить", cb("u"))])
-    return rows
+def _load(csv_path: str) -> list[tk.Ticket]:
+    return tk.load_tickets(csv_path)
 
 
-def menu_keyboard() -> Keyboard:
-    return [
-        [("🟡 Ожидают", "l:pending"), ("📊 Сводка", "m:summary")],
-        [("✅ Подтверждённые", "l:confirmed"), ("⏸ Отложенные", "l:deferred")],
-        [("❌ Отклонённые", "l:rejected"), ("⚠ С предупреждениями", "l:warn")],
-        [("📋 Все тикеты", "l:all")],
-    ]
+def _error_screen(exc: Exception) -> sc.Screen:
+    msg = str(exc)
+    if isinstance(exc, PermissionError):
+        msg = "CSV занят другой программой (например, открыт в Excel). Закройте файл и повторите."
+    return sc.Screen(f"⚠ Ошибка CSV: {sc.e(msg)[:400]}", [[("🔄 Повторить", "h"), ("🏠 Меню", "h")]])
 
 
-def list_tickets(csv_path: str, key: str) -> list[tk.Ticket]:
-    _, pred = LIST_FILTERS[key]
-    return [t for t in tk.load_tickets(csv_path) if pred(t)]
+def home(csv_path: str) -> Reply:
+    try:
+        return Reply(screen=sc.home(_load(csv_path)), new_message=True)
+    except (tk.TicketError, OSError) as exc:
+        return Reply(screen=_error_screen(exc), new_message=True)
 
 
-def _card(res: tk.ConfirmResult) -> tuple[str, Keyboard]:
-    return tk.format_ticket_message(res.ticket), ticket_keyboard(res.ticket)
+def open_list(csv_path: str, key: str = "p") -> Reply:
+    try:
+        return Reply(screen=sc.list_screen(_load(csv_path), key, 0), new_message=True)
+    except (tk.TicketError, OSError) as exc:
+        return Reply(screen=_error_screen(exc), new_message=True)
 
 
-def handle_callback(csv_path: str, data: str | None, user_id: int | None,
-                    username: str | None, allowed: frozenset[int]) -> CallbackOutcome:
+def open_risk(csv_path: str) -> Reply:
+    try:
+        return Reply(screen=sc.risk_screen(_load(csv_path)), new_message=True)
+    except (tk.TicketError, OSError) as exc:
+        return Reply(screen=_error_screen(exc), new_message=True)
+
+
+def open_card(csv_path: str, ticket_id: str) -> Reply:
+    try:
+        ts = _load(csv_path)
+    except (tk.TicketError, OSError) as exc:
+        return Reply(screen=_error_screen(exc), new_message=True)
+    tid = ticket_id.strip().upper()
+    if all(t.ticket_id != tid for t in ts):
+        ids = ", ".join(t.ticket_id for t in ts[:6])
+        return Reply(screen=sc.Screen(f"Тикет {sc.e(tid)} не найден. Например: {sc.e(ids)}…", [[("🏠 Меню", "h")]]), new_message=True)
+    return Reply(screen=sc.card(ts, "a", tid), new_message=True)
+
+
+def handle_callback(csv_path: str, data: str | None, user_id: int | None, username: str | None,
+                    allowed: frozenset[int], state: dict) -> Reply:
     if not is_allowed(user_id, allowed):
-        return CallbackOutcome("Нет доступа")
-    if data and data.startswith("l:") and data[2:] in LIST_FILTERS:
-        return CallbackOutcome(LIST_FILTERS[data[2:]][0], send_list=data[2:])
-    if data == "m:summary":
-        return CallbackOutcome("Сводка", send_list="summary")
-    parsed = tk.parse_action(data)
-    if parsed is None:
-        return CallbackOutcome("Неизвестная кнопка")
-    action, ticket_id = parsed
+        return Reply("Нет доступа")
+    r = sc.parse(data)
+    if r.kind == "noop":
+        return Reply()
+    if r.kind == "unknown":
+        return Reply("Кнопка устарела, открываю меню", home(csv_path).screen)
+    if r.kind not in ("save", "edit"):
+        state.pop(EDIT_KEY, None)  # любая навигация отменяет начатую правку
     by = who(user_id, username)
     try:
-        if action in tk.ACTIONS:
-            res = tk.set_status(csv_path, ticket_id, tk.ACTIONS[action], by)
-            if action == "c" and res.ok and not res.already:
-                res = tk.ConfirmResult(True, False, f"Тикет {ticket_id} подтверждён. На биржу ничего не отправлено.", res.ticket)
-        elif action == "x":
-            res = tk.set_override(csv_path, ticket_id, "stop", None, by)
+        if r.kind == "home":
+            return Reply("", sc.home(_load(csv_path)))
+        if r.kind == "risk":
+            return Reply("", sc.risk_screen(_load(csv_path)))
+        if r.kind == "list":
+            return Reply("", sc.list_screen(_load(csv_path), r.key, r.page))
+        if r.kind in ("card", "cancel"):
+            return Reply("Отменено" if r.kind == "cancel" else "", sc.card(_load(csv_path), r.key, r.ticket_id))
+        if r.kind == "action":
+            res = tk.set_status(csv_path, r.ticket_id, sc.ACTIONS[r.action], by)
+            ts = _load(csv_path)
+            if not res.ok:
+                return Reply(res.message[:190], sc.card(ts, r.key, r.ticket_id, notice=res.message))
+            note = "" if res.already else sc.ACTION_DONE[r.action]
+            if r.action == "c" and not res.already:
+                note += ". На биржу ничего не отправлено"
+            return Reply(res.message[:190], sc.card(ts, r.key, r.ticket_id, notice=note))
+        if r.kind == "reset":
+            res = tk.set_override(csv_path, r.ticket_id, "stop", None, by)
             if res.ok:
-                res2 = tk.set_override(csv_path, ticket_id, "take", None, by)
-                res = res2 if res2.ok else res
-        elif action in ("s", "t"):
-            t = tk.find_ticket(csv_path, ticket_id)
+                res = tk.set_override(csv_path, r.ticket_id, "take", None, by)
+            return Reply(res.message[:190], sc.card(_load(csv_path), r.key, r.ticket_id,
+                                                    notice="↺ Уровни возвращены к согласованным" if res.ok else res.message))
+        if r.kind == "edit":
+            t = tk.find_ticket(csv_path, r.ticket_id)
             if t is None:
-                return CallbackOutcome(f"Тикет {ticket_id} не найден в CSV")
-            fld = "stop" if action == "s" else "take"
-            cur = t.stop if fld == "stop" else t.take
-            name = "стоп" if fld == "stop" else "тейк"
-            hint = "ниже входа" if (t.side.lower() in {"long", "buy"}) == (fld == "stop") else "выше входа"
-            return CallbackOutcome(
-                f"Жду новый {name}",
-                prompt=(f"Новый {name} для {ticket_id} (сейчас {cur}). Пришлите число, {hint}.\n"
-                        f"«-» — вернуть согласованный, /cancel — отмена."),
-                awaiting=(ticket_id, fld),
-            )
-        else:  # "u" — обновить карточку
-            t = tk.find_ticket(csv_path, ticket_id)
-            if t is None:
-                return CallbackOutcome(f"Тикет {ticket_id} не найден в CSV")
-            return CallbackOutcome("Обновлено", tk.format_ticket_message(t), ticket_keyboard(t), keep_button=False)
+                return Reply("Тикет не найден", sc.home(_load(csv_path)))
+            state[EDIT_KEY] = {"tid": t.ticket_id, "field": r.field, "list": r.key}
+            return Reply("Пришлите число в чат", sc.edit_prompt(t, r.field, r.key))
+        if r.kind == "save":
+            ed = state.get(EDIT_KEY)
+            if not ed or ed.get("tid") != r.ticket_id or "value" not in ed:
+                return Reply("Нечего сохранять", sc.card(_load(csv_path), r.key, r.ticket_id))
+            state.pop(EDIT_KEY, None)
+            res = tk.set_override(csv_path, r.ticket_id, ed["field"], ed["value"], by)
+            return Reply(res.message[:190], sc.card(_load(csv_path), r.key, r.ticket_id,
+                                                    notice=("💾 " + res.message) if res.ok else res.message))
     except (tk.TicketError, OSError) as exc:  # OSError: файл занят (например, открыт в Excel)
-        return CallbackOutcome(f"Ошибка CSV: {exc}"[:200])
-    if not res.ok:
-        return CallbackOutcome(res.message[:200])
-    text, kb = _card(res)
-    return CallbackOutcome(res.message[:200], text, kb, keep_button=False)
+        return Reply("Ошибка CSV", _error_screen(exc))
+    return Reply("Неизвестная кнопка")
 
 
-def handle_text(csv_path: str, awaiting: tuple[str, str], text: str, user_id: int | None,
-                username: str | None, allowed: frozenset[int]) -> TextOutcome:
-    """Ответ на вопрос «новый стоп/тейк». done=False — ввод неверный, ждём ещё."""
+def handle_text(csv_path: str, text: str, user_id: int | None, username: str | None,
+                allowed: frozenset[int], state: dict) -> Reply:
+    """Текст в чате: кнопки постоянной клавиатуры или число при правке уровня."""
     if not is_allowed(user_id, allowed):
-        return TextOutcome("Нет доступа")
-    ticket_id, fld = awaiting
-    raw = text.strip()
+        return Reply(screen=sc.Screen("Нет доступа.", []), new_message=True)
+    raw = (text or "").strip()
+    if raw in (sc.REPLY_HOME, sc.REPLY_PENDING, sc.REPLY_RISK):
+        state.pop(EDIT_KEY, None)
+        return {sc.REPLY_HOME: home, sc.REPLY_PENDING: open_list, sc.REPLY_RISK: open_risk}[raw](csv_path)
+    ed = state.get(EDIT_KEY)
+    if not ed:
+        return Reply(screen=sc.Screen("Откройте меню кнопкой «🏠 Меню» внизу или командой /start.",
+                                      [[("🏠 Меню", "h")]]), new_message=True)
     value = None if raw in {"-", "—", "сброс", "reset"} else raw
     try:
-        res = tk.set_override(csv_path, ticket_id, fld, value, who(user_id, username))
+        before, after, err = tk.preview_override(csv_path, ed["tid"], ed["field"], value)
+        if err:
+            t = before or tk.find_ticket(csv_path, ed["tid"])
+            if t is None:
+                state.pop(EDIT_KEY, None)
+                return Reply(screen=sc.home(_load(csv_path)), new_message=True)
+            return Reply(screen=sc.edit_prompt(t, ed["field"], ed["list"], error=err + ". Попробуйте ещё раз."))
     except (tk.TicketError, OSError) as exc:
-        return TextOutcome(f"Ошибка CSV: {exc}"[:300])
-    if not res.ok:
-        return TextOutcome(res.message + "\nПопробуйте ещё раз или /cancel.", done=False)
-    return TextOutcome(res.message, res.ticket)
-
-
-def handle_confirm(csv_path: str, data: str | None, user_id: int | None,
-                   username: str | None, allowed: frozenset[int]) -> CallbackOutcome:
-    """Совместимость со старыми кнопками «confirm:<id>»."""
-    out = handle_callback(csv_path, data, user_id, username, allowed)
-    if out.answer == "Нет доступа":
-        return CallbackOutcome("Нет прав на подтверждение")
-    return out
+        return Reply(screen=_error_screen(exc))
+    ed["value"] = value
+    return Reply(screen=sc.edit_preview(before, after, ed["field"], ed["list"]))
